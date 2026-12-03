@@ -1,0 +1,52 @@
+# Restic exclude patterns. $HOME is expanded. A name with no slash matches anywhere.
+# Directories tagged with CACHEDIR.TAG (e.g. Rust target/) are skipped automatically.
+
+# Dependencies and build output: rebuild these with npm/pip/cargo install
+node_modules
+.venv
+venv
+__pycache__
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.next
+.turbo
+.terraform
+.gradle
+target
+
+# Docker database volumes: owned by the container user, and live DB files aren't a safe backup.
+# Use pg_dump / mysqldump for databases you care about.
+postgres-data
+mysql-data
+
+# Big files you can download again
+*.iso
+
+# Browsers and chat apps: signing in again restores these
+$HOME/.config/google-chrome
+$HOME/.config/google-chrome-for-testing
+$HOME/.config/chromium
+$HOME/.config/Slack
+$HOME/.config/discord
+
+# VS Code: keep only user settings, keybindings, snippets and profiles
+$HOME/.config/Code/*
+!$HOME/.config/Code/User
+$HOME/.config/Code/User/workspaceStorage
+$HOME/.config/Code/User/History
+
+# Restic's own credentials stay on each machine and are not backed up
+$HOME/.config/restic
+
+# Claude / Codex caches
+$HOME/.claude/plugins/cache
+$HOME/.claude/security/agent-sdk-venv
+$HOME/.claude/shell-snapshots
+$HOME/.claude/session-env
+$HOME/.claude/cache
+$HOME/.claude.json.backup
+$HOME/.codex/packages
+$HOME/.codex/cache
+$HOME/.codex/logs*
+$HOME/.codex/tmp
