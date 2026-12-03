@@ -1,4 +1,4 @@
-# laptop-to-new-pc
+# AMPM: A More Portable Machine
 
 Back up my home folder with [restic](https://restic.net) to Cloudflare R2, and restore it onto a fresh Ubuntu install on any of my machines.
 
@@ -47,10 +47,11 @@ Backups are manual: run `bin/backup.sh` whenever you want a new snapshot (it onl
 
 ## New Ubuntu install: get everything back
 
-On the new machine you need these scripts before you can restore. Either clone this repo from GitHub, copy the folder over with a USB stick, or do it by hand (see below).
+Fresh Ubuntu doesn't ship with git, so download the scripts as an archive (public repo, no login needed):
 
 ```bash
-cd laptop-to-new-pc
+wget -qO- https://github.com/shpeedle/AMPM/archive/main.tar.gz | tar xz
+cd AMPM-main
 bin/setup.sh                 # same R2 details + same password; connects to the existing repo
 bin/restore.sh --dry-run -v  # optional: preview
 bin/restore.sh               # restores the latest snapshot into $HOME
@@ -70,7 +71,7 @@ restic snapshots                                   # prompts for the password
 restic restore latest:/home/shpeedle --target ~ --host main
 ```
 
-That restores `~/repos/laptop-to-new-pc` too, so the scripts are back after that.
+That restores your git checkout of this repo too, so the scripts are back after that.
 
 ## Everyday commands
 
