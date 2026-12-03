@@ -12,6 +12,8 @@ source "$(dirname "$0")/lib.sh"
 load_env
 
 snap="${1:-latest}"; shift || true
+# RESTIC_HOST only picks which "latest" to use; restic refuses it alongside an explicit ID.
+[[ "$snap" == latest ]] || unset RESTIC_HOST
 
 json="$(restic snapshots --json "$snap")"
 IFS=$'\t' read -r id time oldhome < <(python3 -c '
@@ -19,7 +21,7 @@ import json, os, sys
 s = json.load(sys.stdin)
 if not s: sys.exit("no matching snapshot (check RESTIC_HOST in ~/.config/restic/env, or pass an ID)")
 s = s[-1]
-print(s["short_id"], s["time"][:16].replace("T", " "), os.path.commonpath(s["paths"]), sep="\t")
+print(s["short_id"], s["time"][:16].replace("T", " "), os.path.commonpath([os.path.dirname(p) for p in s["paths"]]), sep="\t")
 ' <<<"$json")
 
 echo "Snapshot $id from $time"
@@ -29,6 +31,7 @@ if [[ " $* " != *" --dry-run "* ]]; then
   [[ "$ok" == [yY]* ]] || exit 1
 fi
 
+unset RESTIC_HOST
 restic restore "$id:$oldhome" --target "$HOME" "$@"
 
 if [[ " $* " != *" --dry-run "* ]]; then

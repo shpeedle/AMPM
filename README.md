@@ -83,12 +83,21 @@ bin/rs ls latest /home/shpeedle/Documents  # browse
 bin/rs restore latest --include /home/shpeedle/Documents/foo.pdf --target /tmp/r  # get one file back
 bin/rs stats --mode raw-data               # space used in R2
 bin/backup.sh                              # back up now
+bin/backup.sh --keep 2                     # back up, then delete all but the newest 2 snapshots
+bin/forget.sh                              # list snapshots (all backup names)
+bin/forget.sh 1a2b3c4d                     # delete a snapshot and free its space (asks first)
 bin/prune.sh                               # drop old snapshots + verify
 ```
 
 ## Several machines
 
 Snapshots are grouped under a **backup name** (`RESTIC_HOST` in `~/.config/restic/env`, default `main`) rather than the hostname. A rebuilt desktop that reuses `main` continues the same history. If two machines should both back up at the same time, give the second one a different name (e.g. `laptop`). Restore it with `RESTIC_HOST=laptop bin/restore.sh`, or pass a snapshot ID.
+
+## Deleting snapshots to save space
+
+Snapshots share data: each one only adds the files that changed since the one before. Deleting an old snapshot frees only the data no remaining snapshot uses (files you've since deleted or changed), so it often frees less than its listed size. `bin/rs stats --mode raw-data` shows what you're actually paying for.
+
+Keeping only 1 snapshot means a file you deleted by mistake is gone after the next backup. `--keep 2` or `--keep 3` costs little and gives you a way back.
 
 ## Retention
 
