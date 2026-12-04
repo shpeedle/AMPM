@@ -9,6 +9,7 @@
 # Files that already exist in $HOME are overwritten by the backed-up copy.
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
+help_if_asked "$@"
 load_env
 
 snap="${1:-latest}"; shift || true
@@ -26,7 +27,7 @@ print(s["short_id"], s["time"][:16].replace("T", " "), os.path.commonpath([os.pa
 
 echo "Snapshot $id from $time"
 echo "  $oldhome  ->  $HOME"
-if [[ " $* " != *" --dry-run "* ]]; then
+if [[ " $* " != *" --dry-run "* && " $* " != *" -n "* ]]; then
   read -rp "Restore now, overwriting existing files? [y/N] " ok
   [[ "$ok" == [yY]* ]] || exit 1
 fi
@@ -34,10 +35,11 @@ fi
 unset RESTIC_HOST
 restic restore "$id:$oldhome" --target "$HOME" "$@"
 
-if [[ " $* " != *" --dry-run "* ]]; then
+if [[ " $* " != *" --dry-run "* && " $* " != *" -n "* ]]; then
   echo
   echo "Done. Next steps:"
   echo "  - Log out and back in so shell and desktop settings take effect"
   echo "  - Back up from this machine later with: $BACKUP_DIR/bin/backup.sh"
+  echo "  - Turn on scheduled backups if you want them: $BACKUP_DIR/bin/setup.sh --timers"
   echo "  - Reinstall dependencies inside projects as needed (npm install, uv sync, cargo build...)"
 fi

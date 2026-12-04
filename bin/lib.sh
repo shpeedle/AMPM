@@ -1,16 +1,65 @@
 # Shared helpers, sourced by the other scripts.
+# shellcheck shell=bash
 BACKUP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Credentials (repository, keys, password). Never backed up.
 RESTIC_CONF="${RESTIC_CONF:-$HOME/.config/restic}"
+# Your settings and extra include/exclude lists. Backed up with ~/.config.
+AMPM_CONF="${AMPM_CONF:-$HOME/.config/ampm}"
 export PATH="$HOME/.local/bin:$PATH"
 
 die() { echo "error: $*" >&2; exit 1; }
 
+# Print the comment block at the top of the calling script when -h/--help is passed.
+help_if_asked() {
+  local a
+  for a in "$@"; do
+    if [[ "$a" == -h || "$a" == --help ]]; then
+      sed -n '2,/^[^#]/{/^#/!q;s/^# \{0,1\}//;p}' "$0"
+      exit 0
+    fi
+  done
+}
+
+# Settings with their defaults. Override any of them in $AMPM_CONF/config
+# (see config.example in the repo).
+# shellcheck disable=SC2034  # used by the scripts that source this file
+load_settings() {
+  KEEP_LAST=0
+  KEEP_DAILY=7
+  KEEP_WEEKLY=4
+  KEEP_MONTHLY=12
+  KEEP_YEARLY=0
+  CHECK_SUBSET=2%
+  BACKUP_SCHEDULE=daily
+  PRUNE_SCHEDULE="Sun 12:00"
+  USE_DEFAULT_LISTS=yes
+  NOTIFY=yes
+  if [[ -f "$AMPM_CONF/config" ]]; then
+    # shellcheck source=/dev/null
+    source "$AMPM_CONF/config"
+  fi
+}
+
 load_env() {
   [[ -f "$RESTIC_CONF/env" ]] || die "no $RESTIC_CONF/env, run bin/setup.sh first"
-  set -a; source "$RESTIC_CONF/env"; set +a
+  set -a
+  # shellcheck source=/dev/null
+  source "$RESTIC_CONF/env"
+  set +a
+  load_settings
+}
+
+# The include/exclude files in use: the repo defaults (unless USE_DEFAULT_LISTS=no),
+# then your own from $AMPM_CONF, if present.
+list_files() {
+  local name="$1"
+  [[ "$USE_DEFAULT_LISTS" == no ]] || echo "$BACKUP_DIR/restic/$name"
+  [[ ! -f "$AMPM_CONF/$name" ]] || echo "$AMPM_CONF/$name"
 }
 
 notify() {
   echo "$*" >&2
-  command -v notify-send >/dev/null && notify-send -u critical "restic backup" "$*" || true
+  if [[ "$NOTIFY" != no ]] && command -v notify-send >/dev/null; then
+    notify-send -u critical "AMPM backup" "$*" || true
+  fi
 }

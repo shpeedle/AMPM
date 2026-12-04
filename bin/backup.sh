@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Back up the paths in restic/includes.txt.
+# Back up the paths in the include lists (restic/includes.txt and ~/.config/ampm/includes.txt).
 #
 #   bin/backup.sh               new snapshot, keep all older ones
 #   bin/backup.sh --keep 2      new snapshot, then delete all but the newest 2 and free the space
 #   bin/backup.sh --dry-run -v  any other args go to restic
 set -uo pipefail
 source "$(dirname "$0")/lib.sh"
+help_if_asked "$@"
 load_env
 
 keep=""
@@ -18,17 +19,27 @@ while (($#)); do
 done
 
 list="$(mktemp)"; trap 'rm -f "$list"' EXIT
+excludes=()
+while read -r f; do excludes+=(--exclude-file "$f"); done < <(list_files excludes.txt)
+
 shopt -s nullglob
 IFS=$'\n'
-while read -r line; do
-  [[ -z "$line" || "$line" == \#* ]] && continue
-  for p in $HOME/$line; do [[ -e "$p" ]] && echo "$p"; done
-done < "$BACKUP_DIR/restic/includes.txt" > "$list"
+while read -r inc; do
+  while read -r line; do
+    line="${line%$'\r'}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    # Unquoted on purpose: globs in the list are expanded, relative to $HOME.
+    # shellcheck disable=SC2086
+    for p in $HOME/$line; do [[ -e "$p" ]] && echo "$p"; done
+  done < "$inc"
+done < <(list_files includes.txt) | sort -u > "$list"
 unset IFS
+
+[[ -s "$list" ]] || die "nothing to back up: none of the paths in the include lists exist"
 
 restic backup \
   --files-from-verbatim "$list" \
-  --exclude-file "$BACKUP_DIR/restic/excludes.txt" \
+  "${excludes[@]}" \
   --exclude-caches \
   --tag home \
   --skip-if-unchanged \
@@ -42,7 +53,7 @@ case $rc in
 esac
 
 # Only delete old snapshots after a successful backup, and never on a dry run.
-if [[ -n "$keep" && " ${args[*]} " != *" --dry-run "* ]]; then
+if [[ -n "$keep" && " ${args[*]} " != *" --dry-run "* && " ${args[*]} " != *" -n "* ]]; then
   echo
   echo "Keeping the newest $keep snapshot(s) for '$RESTIC_HOST', deleting older ones..."
   restic forget --host "$RESTIC_HOST" --tag home --group-by host,tags --keep-last "$keep" --prune || exit 1
