@@ -1,104 +1,146 @@
 # AMPM: A More Portable Machine
 
-Back up my home folder with [restic](https://restic.net) to Cloudflare R2, and restore it onto a fresh Ubuntu install on any of my machines.
+[![CI](https://github.com/shpeedle/AMPM/actions/workflows/ci.yml/badge.svg)](https://github.com/shpeedle/AMPM/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Everything is encrypted on this machine before upload, with a password only I know.
+Back up your Linux home folder with [restic](https://restic.net) to Cloudflare R2 (or any S3-compatible storage, a USB disk, or a NAS), and get it all back on a fresh install with three commands.
 
-## What's backed up
+- **Encrypted on your machine** before upload, with a password only you know.
+- **Sensible defaults:** your files, SSH and GPG keys, dotfiles and app config are backed up. `node_modules`, venvs, caches, build output and browser profiles are skipped.
+- **Easy to tailor:** add or drop paths and change retention and schedules in `~/.config/ampm/`, without touching the repo.
+- **A handful of small bash scripts** around restic, so you can see everything it does.
 
-The list is in `restic/includes.txt`, and `restic/excludes.txt` trims it down. Roughly:
+A typical developer home folder comes to roughly 16 GB of files and **~9 GB stored**, which fits in R2's 10 GB free tier.
 
-- **Data:** `repos`, `Documents`, `Desktop`, `Downloads`, `Pictures`, `Music`, `Videos`, loose `~/*.sh` and `~/*.yml` files
-- **Secrets:** `~/.ssh`, `~/.gnupg`, GNOME keyrings
-- **Config:** shell rc files and history, `.gitconfig*`, `.tmux.conf`, `.npmrc`, `~/.config`, fonts, `~/.claude`, `~/.codex`
-- **Not backed up:** `node_modules`, venvs, `target`, `.next` and other build output; `.cache`; `Games` and Steam; toolchains (`go`, `.rustup`, `.nvm`, `.cargo`); `*.iso`; Chrome, Slack and Discord profiles (signing in restores them); Docker DB volumes
+## Quick start
 
-The first measurement was about 16 GB of files, **~9 GB stored** after compression, which fits in R2's 10 GB free tier.
+You need a Linux machine with bash (tested on Ubuntu; other distros should work). `setup.sh` installs restic for you.
 
-## What to keep in your password manager
+**1. Create storage.** For Cloudflare R2 (free up to 10 GB, with no download fees):
 
-You need these four values to restore onto a new machine. They are stored only in `~/.config/restic/`, which is **not** backed up.
+1. Cloudflare dashboard → **R2 Object Storage** → **Create bucket**, e.g. `restic-backups` (location Automatic, Standard storage class).
+2. Copy your **Account ID** from the R2 overview page.
+3. **R2 → Manage API tokens → Create API token** (an Account API token) with **Object Read & Write** access to only that bucket. Copy the **Access Key ID** and **Secret Access Key**. The secret is only shown once.
 
-1. R2 **Account ID** and **bucket name**
-2. R2 **Access Key ID** and **Secret Access Key**
-3. The **restic repository password**. If you lose it, the backup cannot be recovered.
+Using something else? `setup.sh` also takes any S3-compatible service (Backblaze B2, AWS S3, Wasabi, MinIO) or any [restic repository](https://restic.readthedocs.io/en/stable/030_preparing_a_new_repo.html) (`/media/usb/ampm`, `sftp:me@nas:/srv/ampm`, …).
 
-## One-time: create the R2 bucket and API token
-
-1. Cloudflare dashboard → **R2 Object Storage** → **Create bucket**. Name it e.g. `restic-backups`, leave location as Automatic, and use the Standard storage class.
-2. On the R2 overview page, copy your **Account ID** (right sidebar).
-3. **R2 → Manage API tokens → Create API token** (an Account API token):
-   - Permissions: **Object Read & Write**
-   - Specify bucket: only `restic-backups`
-   - TTL: forever
-4. Copy the **Access Key ID** and **Secret Access Key**. The secret is only shown once.
-
-## First machine: start backing up
-
-Run these in a normal terminal, because they prompt for input:
+**2. Get AMPM and back up.** Run this in a normal terminal, because it prompts for input:
 
 ```bash
-cd ~/repos/laptop-to-new-pc
-bin/setup.sh            # installs restic, asks for R2 details + password, creates the repo
-bin/backup.sh           # first backup (uploads ~9 GB)
+git clone https://github.com/shpeedle/AMPM.git ~/AMPM   # or the wget line below
+cd ~/AMPM
+bin/setup.sh       # installs restic, asks for storage details + a password, creates the repo
+bin/backup.sh      # first backup; later ones only upload what changed
 ```
 
-Backups are manual: run `bin/backup.sh` whenever you want a new snapshot (it only uploads changes), and `bin/prune.sh` now and then to drop old snapshots. If you ever want them on a schedule, `bin/setup.sh --timers` installs a daily backup and weekly prune; `systemctl --user disable --now restic-backup.timer restic-prune.timer` turns them off again.
+**3. Save these in your password manager.** They're stored only in `~/.config/restic/`, which is **not** backed up, and you need them to restore:
 
-## New Ubuntu install: get everything back
+- the storage details (for R2: Account ID, bucket name, Access Key ID, Secret Access Key)
+- the **repository password**. If you lose it, the backup cannot be recovered.
 
-Fresh Ubuntu doesn't ship with git, so download the scripts as an archive (public repo, no login needed):
+Backups only run when you start them. To run them on a schedule instead (daily backup and weekly cleanup by default), use `bin/setup.sh --timers`. `bin/setup.sh --remove-timers` turns the schedule off.
+
+## Restore onto a new machine
+
+Fresh Ubuntu doesn't ship with git, so download the scripts as an archive:
 
 ```bash
 wget -qO- https://github.com/shpeedle/AMPM/archive/main.tar.gz | tar xz
 cd AMPM-main
-bin/setup.sh                 # same R2 details + same password; connects to the existing repo
+bin/setup.sh                 # same storage details + same password; connects to the existing repo
 bin/restore.sh --dry-run -v  # optional: preview
 bin/restore.sh               # restores the latest snapshot into $HOME
 ```
 
-Then log out and back in. Run `npm install`, `uv sync` and so on in the projects you use.
+Then log out and back in, and reinstall dependencies in the projects you use (`npm install`, `uv sync`, …).
 
-- The old username doesn't matter: `/home/<old-user>/…` is restored into the new `$HOME`.
+- The username can differ: `/home/<old-user>/…` is restored into the new `$HOME`.
+- Your AMPM settings in `~/.config/ampm/` come back with the restore.
 - Don't run `bin/backup.sh` (or turn on timers) on the new machine until after restoring, or `latest` will become a snapshot of an empty home folder.
 
-**Without the scripts:** download restic from <https://github.com/restic/restic/releases>, then:
+<details>
+<summary>Restoring without AMPM, using only restic</summary>
+
+Download restic from <https://github.com/restic/restic/releases>, then:
 
 ```bash
-export RESTIC_REPOSITORY=s3:https://<ACCOUNT_ID>.r2.cloudflarestorage.com/restic-backups
+export RESTIC_REPOSITORY=s3:https://<ACCOUNT_ID>.r2.cloudflarestorage.com/<BUCKET>
 export AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… AWS_DEFAULT_REGION=auto
-restic snapshots                                   # prompts for the password
-restic restore latest:/home/shpeedle --target ~ --host main
+restic snapshots                                       # prompts for the password; note the old home path
+restic restore latest:/home/<old-user> --target ~ --host main
 ```
 
-That restores your git checkout of this repo too, so the scripts are back after that.
+</details>
+
+## Make it yours
+
+`bin/setup.sh` creates three files in `~/.config/ampm/`. They're all optional, and they're backed up, so they follow you to new machines.
+
+| File | What it's for |
+|---|---|
+| `includes.txt` | Extra paths to back up, relative to `$HOME`, e.g. `Games/saves` |
+| `excludes.txt` | Extra things to skip, e.g. `$HOME/Videos` or `*.mkv`. This is also how you drop one of the defaults. |
+| `config` | Retention, verification and schedules (see below) |
+
+The defaults are in [`restic/includes.txt`](restic/includes.txt) and [`restic/excludes.txt`](restic/excludes.txt). Roughly:
+
+- **Backed up:** `repos`, `Documents`, `Desktop`, `Downloads`, `Pictures`, `Music`, `Videos`, `Templates`, loose `~/*.sh` / `~/*.yml`; `~/.ssh`, `~/.gnupg`, GNOME keyrings; shell rc files and history, `.gitconfig*`, `.tmux.conf`, `.npmrc`, `~/.config`, fonts, `~/.claude`, `~/.codex`
+- **Skipped:** `node_modules`, venvs, `target`, `.next` and other build output; anything tagged with `CACHEDIR.TAG`; `*.iso`; Chrome, Slack and Discord profiles (signing in again restores them); Docker database volumes; `~/.config/restic`
+
+Settings in `~/.config/ampm/config` (the full list with comments is in [`config.example`](config.example)):
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `KEEP_LAST` / `KEEP_DAILY` / `KEEP_WEEKLY` / `KEEP_MONTHLY` / `KEEP_YEARLY` | `0` / `7` / `4` / `12` / `0` | What `bin/prune.sh` keeps. `0` turns a rule off. |
+| `CHECK_SUBSET` | `2%` | Share of stored data re-downloaded and verified after each prune |
+| `BACKUP_SCHEDULE` | `daily` | When the backup timer fires ([systemd calendar syntax](https://www.freedesktop.org/software/systemd/man/latest/systemd.time.html#Calendar%20Events)) |
+| `PRUNE_SCHEDULE` | `Sun 12:00` | When the prune timer fires |
+| `USE_DEFAULT_LISTS` | `yes` | `no` = use only your own include/exclude lists |
+| `NOTIFY` | `yes` | Desktop notification when a scheduled run fails |
+
+To check what a change does before uploading anything, run `bin/backup.sh --dry-run -v`. After changing a schedule, run `bin/setup.sh --timers` again.
 
 ## Everyday commands
 
-`bin/rs` runs restic with the credentials loaded:
+Every script takes `--help`. `bin/rs` is plain restic with your credentials loaded.
 
 ```bash
-bin/rs snapshots                           # list backups
-bin/rs ls latest /home/shpeedle/Documents  # browse
-bin/rs restore latest --include /home/shpeedle/Documents/foo.pdf --target /tmp/r  # get one file back
-bin/rs stats --mode raw-data               # space used in R2
-bin/backup.sh                              # back up now
-bin/backup.sh --keep 2                     # back up, then delete all but the newest 2 snapshots
-bin/forget.sh                              # list snapshots (all backup names)
-bin/forget.sh 1a2b3c4d                     # delete a snapshot and free its space (asks first)
-bin/prune.sh                               # drop old snapshots + verify
+bin/backup.sh                    # back up now
+bin/backup.sh --keep 2           # back up, then delete all but the newest 2 snapshots
+bin/backup.sh --dry-run -v       # show what would be backed up
+bin/prune.sh                     # apply the retention policy and verify a sample of the data
+bin/prune.sh --dry-run           # show what the retention policy would delete
+bin/forget.sh                    # list snapshots
+bin/forget.sh 1a2b3c4d           # delete a snapshot and free its space (asks first)
+bin/rs snapshots                 # list backups
+bin/rs ls latest                 # browse the latest snapshot
+bin/rs restore latest --include /home/me/Documents/foo.pdf --target /tmp/r   # get one file back
+bin/rs stats --mode raw-data     # space actually used in storage
 ```
 
 ## Several machines
 
-Snapshots are grouped under a **backup name** (`RESTIC_HOST` in `~/.config/restic/env`, default `main`) rather than the hostname. A rebuilt desktop that reuses `main` continues the same history. If two machines should both back up at the same time, give the second one a different name (e.g. `laptop`). Restore it with `RESTIC_HOST=laptop bin/restore.sh`, or pass a snapshot ID.
+Snapshots are grouped under a **backup name** (`RESTIC_HOST` in `~/.config/restic/env`, default `main`) rather than the hostname. A rebuilt machine that reuses `main` continues the same history. If two machines should both back up at the same time, give the second one its own name (e.g. `laptop`). Restore it with `RESTIC_HOST=laptop bin/restore.sh`, or pass a snapshot ID.
 
-## Deleting snapshots to save space
+## Snapshots and space
 
 Snapshots share data: each one only adds the files that changed since the one before. Deleting an old snapshot frees only the data no remaining snapshot uses (files you've since deleted or changed), so it often frees less than its listed size. `bin/rs stats --mode raw-data` shows what you're actually paying for.
 
-Keeping only 1 snapshot means a file you deleted by mistake is gone after the next backup. `--keep 2` or `--keep 3` costs little and gives you a way back.
+If you keep only 1 snapshot, a file you delete by mistake is gone after the next backup. `--keep 2` or `--keep 3` costs little and gives you a way back.
 
-## Retention
+## Where things live
 
-`bin/prune.sh` (run it manually): it keeps 7 daily, 4 weekly and 12 monthly snapshots per backup name, deletes the rest, then verifies a random 2% of the stored data.
+| Path | Contents | Backed up? |
+|---|---|---|
+| `~/.config/restic/env`, `password` | Repository location, keys, password (mode 600) | **No.** Keep these in your password manager. |
+| `~/.config/ampm/` | Your settings and include/exclude lists | Yes |
+| `~/.config/systemd/user/restic-*` | Timers, if you turned them on | Yes |
+| This repo | The scripts and default lists | Yes, if it's under `~/repos` |
+
+## Contributing
+
+Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Please report security problems privately through the repo's **Security → Report a vulnerability** page, not in a public issue.
+
+## License
+
+[MIT](LICENSE)
