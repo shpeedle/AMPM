@@ -33,7 +33,7 @@ jobs:
         run: scripts/build-release.sh dist
 
       - name: Attest
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/ampm-*.tar.gz
