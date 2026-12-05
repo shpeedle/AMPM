@@ -1,6 +1,6 @@
 # Contributing to AMPM
 
-Thanks for helping! AMPM is meant to stay small: a few readable bash scripts around restic.
+Thanks for helping! AMPM is meant to stay small: a few readable bash scripts around restic. Questions are best asked in [Discussions](https://github.com/shpeedle/AMPM/discussions), and everyone taking part follows the [code of conduct](CODE_OF_CONDUCT.md).
 
 ## Before you open a pull request
 

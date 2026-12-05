@@ -1,5 +1,8 @@
-blank_issues_enabled: true
+blank_issues_enabled: false
 contact_links:
+  - name: Ask a question
+    url: https://github.com/shpeedle/AMPM/discussions
+    about: How do I…? Is this a good idea? Ask in Discussions rather than opening an issue.
   - name: Report a security problem
     url: https://github.com/shpeedle/AMPM/security/advisories/new
     about: Please report vulnerabilities privately, not in a public issue.
