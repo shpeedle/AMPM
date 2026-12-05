@@ -21,12 +21,12 @@ done
 ((${#policy[@]})) || die "every KEEP_* setting is 0; that would delete all snapshots"
 
 if [[ " $* " == *" --dry-run "* || " $* " == *" -n "* ]]; then
-  exec restic forget --group-by host,tags "${policy[@]}" --dry-run
+  exec restic forget --compact --group-by host,tags "${policy[@]}" --dry-run
 fi
 
 failed() { notify "Prune/check FAILED. Run: journalctl --user -u restic-prune"; exit 1; }
 
-restic forget --group-by host,tags "${policy[@]}" --prune || failed
+restic forget --compact --group-by host,tags "${policy[@]}" --prune || failed
 if [[ "$CHECK_SUBSET" != 0 && "$CHECK_SUBSET" != 0% ]]; then
   restic check --read-data-subset="$CHECK_SUBSET" || failed
 fi

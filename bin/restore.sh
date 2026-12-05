@@ -7,6 +7,7 @@
 #
 # Works when the username differs from the old machine: the old home folder is mapped to $HOME.
 # Files that already exist in $HOME are overwritten by the backed-up copy.
+# AMPM_YES=1 skips the confirmation (bin/ampm asks it itself).
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 help_if_asked "$@"
@@ -27,7 +28,7 @@ print(s["short_id"], s["time"][:16].replace("T", " "), os.path.commonpath([os.pa
 
 echo "Snapshot $id from $time"
 echo "  $oldhome  ->  $HOME"
-if [[ " $* " != *" --dry-run "* && " $* " != *" -n "* ]]; then
+if [[ " $* " != *" --dry-run "* && " $* " != *" -n "* && "${AMPM_YES:-}" != 1 ]]; then
   read -rp "Restore now, overwriting existing files? [y/N] " ok
   [[ "$ok" == [yY]* ]] || exit 1
 fi

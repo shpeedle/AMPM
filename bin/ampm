@@ -1,0 +1,747 @@
+#!/usr/bin/env bash
+# AMPM in your terminal: back up, restore, clean up and change settings from one screen.
+#
+#   bin/ampm     open it (arrow keys or j/k, enter, esc, q to quit)
+#
+# Every action runs one of the other scripts in bin/, so nothing here does anything
+# you couldn't do by hand.
+set -uo pipefail
+source "$(dirname "$0")/lib.sh"
+help_if_asked "$@"
+[[ -t 0 && -t 1 ]] || die "bin/ampm needs an interactive terminal; use the scripts in bin/ directly"
+command -v setsid >/dev/null || die "bin/ampm needs setsid (util-linux)"
+
+shopt -s extglob
+BIN="$BACKUP_DIR/bin"
+MENU_W=30          # left column
+MIN_COLS=78
+MIN_ROWS=24
+
+# --- Palette: black, with red and orange highlights ------------------------
+E=$'\e'
+BG="${E}[0;48;5;16m"           # pure black (also resets bold)
+FG="${E}[38;5;252m"
+DIM="${E}[38;5;243m"
+FAINT="${E}[38;5;237m"
+RED="${E}[38;5;196m"
+ORANGE="${E}[38;5;208m"
+AMBER="${E}[38;5;214m"
+BOLD="${E}[1m"
+SEL_BG="${E}[48;5;234m"         # selected menu row
+
+SPACES="$(printf '%*s' 512 '')"
+F=""   # fit() result
+R=""   # repeat() result
+
+# fit <text> <width>: the text cut or padded to exactly <width> columns, in $F.
+fit() {
+  local s="$1" w="$2"
+  ((w > 0)) || { F=""; return; }
+  ((${#s} > w)) && s="${s:0:w-1}…"
+  F="$s${SPACES:0:w-${#s}}"
+}
+repeat() { R=""; local i; for ((i = 0; i < $2; i++)); do R+="$1"; done; }
+
+# --- Terminal ------------------------------------------------------------------
+tmp="$(mktemp -d)"
+job_pid=""
+full=1
+# Everything happens on the alternate screen, so quitting leaves your terminal as it was.
+# Autowrap is off so writing the last column never scrolls the screen.
+enter_ui() { printf '%s' "${E}[?1049h${E}[?25l${E}[?7l$BG${E}[2J"; stty -echo 2>/dev/null; full=1; }
+# Hand the whole terminal to another program (an editor, first-time setup), then take it back.
+suspend_ui() { printf '%s' "${E}[0m${E}[2J${E}[H${E}[?25h${E}[?7h"; stty echo 2>/dev/null; }
+resume_ui() { printf '%s' "${E}[?25l${E}[?7l$BG${E}[2J"; stty -echo 2>/dev/null; full=1; }
+cleanup() {
+  [[ -n "$job_pid" ]] && { kill -INT -- "-$job_pid" 2>/dev/null || kill -INT "$job_pid" 2>/dev/null; }
+  printf '%s' "${E}[0m${E}[?7h${E}[?25h${E}[2J${E}[?1049l"; stty echo 2>/dev/null
+  jobs -p | xargs -r kill 2>/dev/null
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+trap 'full=1' WINCH
+
+# --- Status (fetched in the background so the screen never waits) ----------
+configured=no
+repo_text="" timers_on=no timers_text="off"
+gen=0   # bumps whenever settings or status change, to refresh cached panel text
+
+short_path() { local p="$1"; [[ "$p" == "$HOME"* ]] && p="~${p#"$HOME"}"; printf '%s' "$p"; }
+
+repo_label() {
+  local r="${RESTIC_REPOSITORY:-}"
+  r="$(sed -E 's#(//[^:/@]+):[^@]*@#\1:***@#' <<<"$r")"   # hide passwords in URLs
+  if [[ "$r" =~ ^s3:https://[^.]+\.r2\.cloudflarestorage\.com/(.+)$ ]]; then
+    r="Cloudflare R2 · ${BASH_REMATCH[1]}"
+  fi
+  printf '%s' "$r"
+}
+
+# Keeps showing the previous values while it refreshes, so the cards don't flicker.
+fetch_status() {
+  { (
+    out="$(restic snapshots --json --no-lock 2>/dev/null)" || { echo error; exit; }
+    python3 -c '
+import json, sys, re
+from datetime import datetime, timezone
+s = json.load(sys.stdin)
+if not s:
+    print("empty"); sys.exit()
+s.sort(key=lambda x: x["time"])
+last = s[-1]
+t = datetime.fromisoformat(re.sub(r"(\.\d{6})\d*", r"\1", last["time"]).replace("Z", "+00:00"))
+secs = (datetime.now(timezone.utc) - t).total_seconds()
+if secs < 90: ago = "just now"
+elif secs < 3600: ago = f"{int(secs // 60)}m ago"
+elif secs < 86400: ago = f"{int(secs // 3600)}h ago"
+else: ago = f"{int(secs // 86400)}d ago"
+size = last.get("summary", {}).get("total_bytes_processed")
+if size is None: size = "–"
+else:
+    for unit in ["B", "KB", "MB", "GB", "TB"]:
+        if size < 1024 or unit == "TB": break
+        size /= 1024
+    size = f"{size:.1f} {unit}"
+print("ok", len(s), t.astimezone().strftime("%b %-d, %H:%M"), ago, size, sep="\t")
+' <<<"$out"
+  ) > "$tmp/status.part" 2>/dev/null || echo error > "$tmp/status.part"
+  mv "$tmp/status.part" "$tmp/status"; } &
+}
+
+check_timers() {
+  timers_on=no; timers_text="off"
+  if systemctl --user is-enabled restic-backup.timer >/dev/null 2>&1; then
+    local next
+    next="$(systemctl --user list-timers restic-backup.timer --no-legend 2>/dev/null \
+            | awk 'NR==1 && $1 != "-" {print $1, substr($3, 1, 5)}')"
+    timers_on=yes
+    timers_text="$BACKUP_SCHEDULE${next:+ · next $next}"
+  fi
+}
+
+load() {
+  [[ -f "$RESTIC_CONF/env" ]] && configured=yes
+  if [[ $configured == yes ]]; then
+    load_env
+    check_timers
+    repo_text="$(repo_label)"
+    fetch_status
+  fi
+  ((gen++))
+}
+
+# --- Menu ----------------------------------------------------------------------
+# An entry with no action is a section heading; an empty label is a spacer.
+items=() acts=()
+sel=0
+build_menu() {
+  items=() acts=()
+  add() { items+=("$1"); acts+=("${2:-}"); }
+  if [[ $configured == no ]]; then
+    add "GET STARTED"; add "Set up AMPM" do_setup; add ""; add "Quit" do_quit
+  else
+    add "BACKUP"; add "Back up now" do_backup; add "Preview a backup" do_preview; add ""
+    add "SNAPSHOTS"; add "Browse snapshots" do_snapshots; add "Restore a snapshot" do_restore
+    add "Clean up old snapshots" do_prune; add "Delete a snapshot" do_forget; add ""
+    add "SETTINGS"; add "Edit settings" do_settings
+    if [[ $timers_on == yes ]]; then add "Turn off scheduled backups" do_timers
+    else add "Turn on scheduled backups" do_timers; fi
+    add ""; add "Quit" do_quit
+  fi
+  ((sel < ${#items[@]})) || sel=0
+  [[ -n "${acts[sel]}" ]] || move 1
+}
+move() { # move <1|-1>: the next selectable entry, wrapping around
+  local n=${#items[@]} i=$sel k
+  for ((k = 0; k < n; k++)); do
+    i=$(( (i + $1 + n) % n ))
+    [[ -n "${acts[i]}" ]] && { sel=$i; return; }
+  done
+}
+
+# --- Right panel: what the selected item does ---------------------------------
+# Lines are "T|title", "P|paragraph" (wrapped), "D|dim paragraph", "K|label|value", or "|".
+describe() {
+  # One "K|label|file" line per list in use.
+  lists() { local lab="$1" f; while read -r f; do echo "K|$lab|$(short_path "$f")"; lab=""; done < <(list_files "$2"); }
+  case "${acts[sel]}" in
+    do_setup) cat <<EOF
+T|Set up AMPM
+P|Connects this machine to your backup storage: Cloudflare R2, any S3-compatible service, or a disk or server restic can reach. It installs restic if needed and asks for a password that encrypts everything.
+|
+P|Already have backups? Use the same storage details and password to get them back.
+|
+D|This opens full screen because it asks a few questions.
+EOF
+    ;;
+    do_backup) cat <<EOF
+T|Back up now
+P|Uploads everything in your include lists that changed since the last backup. Unchanged files are skipped, so after the first run this is usually quick.
+|
+K|Backup name|${RESTIC_HOST:-main}
+$(lists Includes includes.txt)
+$(lists Excludes excludes.txt)
+EOF
+    ;;
+    do_preview) cat <<EOF
+T|Preview a backup
+P|Scans your files and reports how much a backup would upload right now. Nothing is uploaded or changed.
+|
+D|Tip: add extra paths or skips under Edit settings, then preview again.
+EOF
+    ;;
+    do_snapshots) cat <<EOF
+T|Browse snapshots
+P|Lists the snapshots in your storage for this backup name, with their dates and sizes.
+|
+D|Snapshots share data: each one only stores what changed since the one before.
+EOF
+    ;;
+    do_restore) cat <<EOF
+T|Restore a snapshot
+P|Copies a snapshot back into your home folder. You pick which snapshot, then confirm before anything is written.
+|
+K|Restores into|$HOME
+|
+D|Files that already exist are overwritten with the backed-up copy. Files that aren't in the snapshot are left alone.
+EOF
+    ;;
+    do_prune) cat <<EOF
+T|Clean up old snapshots
+P|Applies your retention policy: shows which snapshots it would remove and asks, then deletes them and frees their space. Afterwards it verifies a sample of your stored data.
+|
+K|Keep last|$KEEP_LAST
+K|Keep daily|$KEEP_DAILY
+K|Keep weekly|$KEEP_WEEKLY
+K|Keep monthly|$KEEP_MONTHLY
+K|Keep yearly|$KEEP_YEARLY
+K|Verify|$CHECK_SUBSET of stored data
+EOF
+    ;;
+    do_forget) cat <<EOF
+T|Delete a snapshot
+P|Shows every snapshot in your storage (all backup names), then deletes the ones you pick and frees the space only they use.
+|
+D|Keeping at least 2 or 3 snapshots gives you a way back if you delete a file by mistake.
+EOF
+    ;;
+    do_settings) cat <<EOF
+T|Edit settings
+P|Opens one of your settings files in ${VISUAL:-${EDITOR:-nano}}. They live in $(short_path "$AMPM_CONF") and are backed up, so they follow you to new machines.
+|
+K|config|retention, verification, schedules
+K|includes.txt|extra paths to back up
+K|excludes.txt|extra things to skip
+|
+K|Default lists|$USE_DEFAULT_LISTS
+K|Notifications|$NOTIFY
+EOF
+    ;;
+    do_timers)
+      local what
+      if [[ $timers_on == yes ]]; then
+        what="Backups run on a schedule in the background with systemd timers. Turning them off doesn't touch your snapshots."
+      else
+        what="Runs backups and clean-ups in the background with systemd timers, even when AMPM is closed. Runs missed while the machine was off happen when it's back on."
+      fi
+      cat <<EOF
+T|Scheduled backups
+P|$what
+|
+K|Status|$( [[ $timers_on == yes ]] && echo on || echo off )
+K|Backup|$BACKUP_SCHEDULE
+K|Clean-up|$PRUNE_SCHEDULE
+|
+D|Change the times under Edit settings (BACKUP_SCHEDULE, PRUNE_SCHEDULE).
+EOF
+    ;;
+    do_quit) cat <<EOF
+T|Quit
+P|Leave AMPM. Scheduled backups, if they're on, keep running without it.
+EOF
+    ;;
+  esac
+}
+
+# --- Jobs: run a script in the background and show its output in the panel ----
+mode=menu           # menu | run | input | confirm
+job_title="" job_rc="" job_cancelled=no on_done=""
+prompt="" input="" on_submit="" on_yes=""
+restore_id="" forget_ids=""
+scroll=0
+
+# start_job <title> <command...>
+start_job() {
+  job_title="$1"; shift
+  : > "$tmp/log"; rm -f "$tmp/progress"
+  job_rc="" job_cancelled=no scroll=0 mode=run
+  # Own session/process group, so "cancel" can interrupt the whole pipeline.
+  setsid -w "$@" </dev/null >>"$tmp/log" 2>&1 &
+  job_pid=$!
+}
+
+poll_job() {
+  [[ -n "$job_pid" ]] || return 0
+  kill -0 "$job_pid" 2>/dev/null && return 0
+  wait "$job_pid"; job_rc=$?
+  job_pid=""
+  rm -f "$tmp/progress"
+  load
+  build_menu
+  local next="$on_done"; on_done=""
+  if [[ -n "$next" && $job_rc == 0 && $job_cancelled == no ]]; then "$next"; fi
+}
+
+cancel_job() {
+  [[ -n "$job_pid" ]] || return
+  job_cancelled=yes
+  kill -INT -- "-$job_pid" 2>/dev/null || kill -INT "$job_pid" 2>/dev/null
+}
+
+note() { printf '%s\n' "$@" >> "$tmp/log"; }
+ask() { prompt="$1"; input=""; on_submit="$2"; mode=input; }
+confirm() { prompt="$1"; on_yes="$2"; mode=confirm; }
+declined() { note "" "Cancelled. Nothing was changed."; mode=run; }
+
+# Turns restic's JSON backup output into readable lines, and its progress into a
+# file the panel draws as a bar.
+read -r -d '' BACKUP_FILTER <<'PY'
+import json, os, sys
+prog, dry = sys.argv[1], sys.argv[2] == "dry"
+def size(n):
+    for u in ["B", "KB", "MB", "GB", "TB"]:
+        if abs(n) < 1024 or u == "TB":
+            return f"{int(n)} B" if u == "B" else f"{n:.1f} {u}"
+        n /= 1024
+def dur(s):
+    s = int(s); h, r = divmod(s, 3600); m, s = divmod(r, 60)
+    return f"{h}h {m:02d}m" if h else f"{m}m {s:02d}s" if m else f"{s}s"
+for line in sys.stdin:
+    line = line.rstrip("\n")
+    try:
+        m = json.loads(line)
+        assert isinstance(m, dict)
+    except Exception:
+        if line.strip(): print(line, flush=True)
+        continue
+    t = m.get("message_type")
+    if t == "status":
+        parts = [f"{m.get('files_done', 0):,} of {m.get('total_files', 0):,} files",
+                 f"{size(m.get('bytes_done', 0))} of {size(m.get('total_bytes', 0))}"]
+        if m.get("seconds_remaining"):
+            parts.append(f"about {dur(m['seconds_remaining'])} left")
+        cur = (m.get("current_files") or [""])[0]
+        with open(prog + ".part", "w") as f:
+            f.write(f"{m.get('percent_done', 0)}\t{'  ·  '.join(parts)}\t{cur}\n")
+        os.replace(prog + ".part", prog)
+    elif t == "error":
+        e = m.get("error") or {}
+        msg = e.get("message", "") if isinstance(e, dict) else str(e)
+        print(f"! {m.get('item', '')}: {msg}", flush=True)
+    elif t == "summary":
+        new, chg, unm = m.get("files_new", 0), m.get("files_changed", 0), m.get("files_unmodified", 0)
+        if dry:
+            print(f"✓ A backup now would upload about {size(m.get('data_added', 0))} before compression")
+        elif m.get("snapshot_id"):
+            print(f"✓ Saved snapshot {m['snapshot_id'][:8]}")
+        else:
+            print("✓ Nothing changed since the last backup, so no new snapshot was needed")
+        print(f"  {new:,} new  ·  {chg:,} changed  ·  {unm:,} unchanged files")
+        if not dry:
+            up = m.get("data_added_packed", m.get("data_added", 0))
+            print(f"  Uploaded {size(up)} in {dur(m.get('total_duration', 0))}")
+        sys.stdout.flush()
+PY
+
+# --- Actions -----------------------------------------------------------------
+run_backup() { # run_backup <title> <dry|real> [backup.sh args...]
+  local title="$1" kind="$2"; shift 2
+  # shellcheck disable=SC2016  # expanded by the inner bash
+  start_job "$title" env RESTIC_PROGRESS_FPS=4 bash -c '
+    set -o pipefail
+    script="$1" filter="$2" progress="$3" kind="$4"; shift 4
+    "$script" --json "$@" 2>&1 | python3 -u -c "$filter" "$progress" "$kind"' \
+    _ "$BIN/backup.sh" "$BACKUP_FILTER" "$tmp/progress" "$kind" "$@"
+}
+
+do_backup()    { run_backup "Back up now" real; }
+do_preview()   { run_backup "Preview a backup" dry --dry-run; }
+do_snapshots() { start_job "Snapshots" "$BIN/rs" snapshots --compact; }
+
+do_restore() {
+  start_job "Restore a snapshot" "$BIN/rs" snapshots --compact
+  on_done=restore_ask
+}
+restore_ask() { ask "Snapshot to restore (ID, or enter for latest)" restore_confirm; }
+restore_confirm() {
+  restore_id="${1:-latest}"
+  confirm "Restore $restore_id into $(short_path "$HOME"), overwriting existing files?" restore_go
+}
+restore_go() { start_job "Restoring $restore_id" env AMPM_YES=1 "$BIN/restore.sh" "$restore_id"; }
+
+do_prune() {
+  start_job "Clean up old snapshots" "$BIN/prune.sh" --dry-run
+  on_done=prune_ask
+}
+prune_ask() {
+  if grep -q '^remove ' "$tmp/log"; then
+    confirm "Delete the snapshots listed under 'remove' and free their space?" prune_go
+  else
+    note "" "✓ Nothing to clean up: your retention policy keeps every snapshot."
+  fi
+}
+prune_go() { start_job "Cleaning up old snapshots" "$BIN/prune.sh"; }
+
+do_forget() {
+  start_job "Delete a snapshot" env AMPM_YES=1 "$BIN/forget.sh"
+  on_done=forget_ask
+}
+forget_ask() { ask "Snapshot IDs to delete, separated by spaces" forget_confirm; }
+forget_confirm() {
+  forget_ids="$1"
+  [[ -n "${forget_ids// /}" ]] || { declined; return; }
+  confirm "Permanently delete $forget_ids?" forget_go
+}
+forget_go() {
+  local ids; read -ra ids <<<"$forget_ids"
+  start_job "Deleting $forget_ids" env AMPM_YES=1 "$BIN/forget.sh" "${ids[@]}"
+}
+
+do_settings() {
+  ensure_settings_files >/dev/null
+  job_title="Edit settings" job_rc=0 job_cancelled=no scroll=0
+  : > "$tmp/log"
+  note "  1   config          retention, verification, schedules" \
+       "  2   includes.txt    extra paths to back up" \
+       "  3   excludes.txt    extra things to skip"
+  ask "Which file? (1-3)" settings_open
+}
+settings_open() {
+  local f
+  case "$1" in 1) f=config ;; 2) f=includes.txt ;; 3) f=excludes.txt ;; *) mode=menu; return ;; esac
+  suspend_ui
+  "${VISUAL:-${EDITOR:-nano}}" "$AMPM_CONF/$f"
+  resume_ui
+  load; build_menu
+  mode=menu
+  if [[ $f == config && $timers_on == yes ]]; then
+    job_title="Edit settings" job_rc=0 mode=run
+    : > "$tmp/log"
+    note "Saved $(short_path "$AMPM_CONF/$f")." "" \
+         "Scheduled backups are on: turn them off and on again to apply new schedules."
+  fi
+}
+
+do_timers() {
+  if [[ $timers_on == yes ]]; then
+    start_job "Turning off scheduled backups" "$BIN/setup.sh" --remove-timers
+  else
+    start_job "Turning on scheduled backups" "$BIN/setup.sh" --timers
+  fi
+}
+
+do_setup() {
+  suspend_ui
+  "$BIN/setup.sh"
+  printf '\n  Press any key to go back to AMPM'
+  read -rsn1
+  resume_ui
+  load; build_menu
+}
+
+do_quit() { exit 0; }
+
+# --- Drawing -------------------------------------------------------------------
+spin=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
+tick=0
+desc_key="" desc=()
+PANEL=() pw=0 ph=0
+
+# Panel lines go into PANEL[], each exactly $pw columns wide.
+pl() { fit "$2" "$pw"; PANEL+=("$1$F"); }                    # pl <color> <text>
+pwrap() {                                                    # pwrap <color> <paragraph>
+  local line
+  local w=$((pw - 6)); ((w > 76)) && w=76                     # comfortable reading width
+  while IFS= read -r line; do pl "$1" "   $line"; done < <(fold -s -w "$w" <<<"$2")
+}
+
+panel_describe() {
+  local key="$sel:$pw:$gen"
+  if [[ "$key" != "$desc_key" ]]; then mapfile -t desc < <(describe); desc_key="$key"; fi
+  local d kind a b lab
+  for d in "${desc[@]}"; do
+    IFS='|' read -r kind a b <<<"$d"
+    case "$kind" in
+      T) pl "$BOLD$ORANGE" "   $a"; pl "" "" ;;
+      P) pwrap "$FG" "$a" ;;
+      D) pwrap "$DIM" "$a" ;;
+      K) fit "   $a" 18; lab="$F"; fit "$b" $((pw - 18)); PANEL+=("$DIM$lab$FG$F") ;;
+      *) pl "" "" ;;
+    esac
+  done
+}
+
+panel_job() {
+  # Title, with the job's state on the right.
+  local state scol t
+  if [[ -n "$job_pid" ]]; then state="${spin[tick % ${#spin[@]}]} running"; scol="$ORANGE"
+  elif [[ $job_cancelled == yes ]]; then state="cancelled"; scol="$DIM"
+  elif [[ "$job_rc" == 0 ]]; then state="✓ done"; scol="$AMBER"
+  else state="✗ failed (exit $job_rc)"; scol="$RED"; fi
+  [[ $mode == input || $mode == confirm ]] && { state="waiting for you"; scol="$ORANGE"; }
+  fit "   $job_title" $((pw - 24)); t="$F"
+  fit "$state" 21; PANEL+=("$BOLD$ORANGE$t$BG$scol$F   ")
+  pl "" ""
+
+  # Progress bar while a backup runs.
+  if [[ -f "$tmp/progress" ]]; then
+    local pct="0" info="" cur="" bw=$((pw - 13)) filled pc
+    IFS=$'\t' read -r pct info cur < "$tmp/progress"
+    filled=$(awk -v p="${pct:-0}" -v w="$bw" 'BEGIN { f = int(p * w); if (f > w) f = w; print f }')
+    pc=$(awk -v p="${pct:-0}" 'BEGIN { printf "%3d%%", p * 100 }')
+    repeat "━" "$filled"; local bar_done="$R"
+    repeat "━" $((bw - filled))
+    PANEL+=("   $ORANGE$bar_done$FAINT$R$FG  $pc    ")
+    pl "$FG" "   $info"
+    pl "$DIM" "   $(short_path "$cur")"
+    pl "" ""
+  fi
+
+  # Output, newest at the bottom. ↑↓ scroll back through it.
+  local reserve=0
+  [[ $mode == input || $mode == confirm ]] && reserve=2
+  local room=$((ph - ${#PANEL[@]} - reserve))
+  local -a raw=() log=()
+  [[ -f "$tmp/log" ]] && mapfile -t raw < <(tail -n 2000 "$tmp/log")
+  local w=$((pw - 4)) l c i
+  for l in "${raw[@]}"; do     # wrap long lines, indenting the continuation
+    l="${l##*$'\r'}"; l="${l//$'\t'/    }"
+    l="${l//$'\e'\[*([0-9;?])[a-zA-Z]/}"; l="${l//[$'\e\a\b']/}"   # drop terminal control codes
+    while ((${#l} > w)); do log+=("${l:0:w}"); l="    ${l:w}"; done
+    log+=("$l")
+  done
+  local n=${#log[@]}
+  local max_scroll=$((n > room ? n - room : 0))
+  ((scroll > max_scroll)) && scroll=$max_scroll
+  local start=$((n - room - scroll)); ((start < 0)) && start=0
+  for ((i = start; i < n && i < start + room; i++)); do
+    l="${log[i]}"
+    case "$l" in
+      ✓*) c="$AMBER" ;;
+      '!'*|error*|Fatal*|*FAILED*) c="$RED" ;;
+      *) c="$FG" ;;
+    esac
+    pl "$c" "   $l"
+  done
+
+  # Question at the bottom of the panel.
+  if ((reserve)); then
+    while ((${#PANEL[@]} < ph - 1)); do pl "" ""; done
+    if [[ $mode == input ]]; then
+      local p="$prompt: " shown="$input" room_in
+      room_in=$((pw - 7 - ${#p}))
+      ((room_in < 8)) && { p=""; room_in=$((pw - 7)); }
+      ((${#shown} > room_in)) && shown="…${shown: -$((room_in - 1))}"
+      fit "" $((pw - 6 - ${#p} - ${#shown}))
+      PANEL+=("   $ORANGE› $FG$p$BOLD$shown$BG$ORANGE▏$F")
+    else
+      local q
+      fit "$prompt" $((pw - 14)); q="${F%"${F##*[! ]}"}"
+      fit "" $((pw - 12 - ${#q}))
+      PANEL+=("   $ORANGE› $FG$q  $BOLD${ORANGE}y$BG$DIM / $BOLD${ORANGE}n$BG$F")
+    fi
+  fi
+}
+
+footer_keys() { # footer_keys "key|what" ...  -> $F (colored) and plain length in $FK
+  F="" FK=2
+  local kv
+  for kv in "$@"; do
+    F+="$ORANGE${kv%%|*} $DIM${kv#*|}   "
+    FK=$((FK + ${#kv} + 3))
+  done
+  F="  $F"
+}
+
+draw() {
+  local cols rows
+  cols=$(tput cols); rows=$(tput lines)
+  local o="$BG"
+  ((full)) && { o+="${E}[2J"; full=0; }
+
+  if ((cols < MIN_COLS || rows < MIN_ROWS)); then
+    fit "  AMPM needs a bigger window: at least ${MIN_COLS}×${MIN_ROWS} (now ${cols}×${rows})" "$cols"
+    printf '%s' "$o${E}[H$ORANGE$F${E}[J"
+    return
+  fi
+
+  local -a L=()
+  repeat "─" "$cols"; local rule="$FAINT$R"
+  local blank; fit "" "$cols"; blank="$F"
+
+  # Short windows drop the spacer lines so the menu still fits.
+  local gap=1; ((rows < 30)) && gap=0
+
+  # Header: logo on the left, where backups go on the right.
+  ((gap)) && L+=("$blank")
+  local right="" rplain=""
+  if [[ $configured == yes ]]; then
+    local repo="$repo_text" host="${RESTIC_HOST:-main}"
+    local max=$((cols - 21 - ${#host} - 12))
+    ((${#repo} > max)) && repo="…${repo: -$((max - 1))}"
+    rplain="${RESTIC_HOST:-main}  ·  $repo  "
+    right="$FG${RESTIC_HOST:-main}$DIM  ·  $FG$repo  "
+  fi
+  fit "" $((cols - 21 - ${#rplain}))
+  L+=("  $RED▄▀█ $ORANGE█▀▄▀█ $AMBER█▀█ $ORANGE█▀▄▀█$BG$F$right")
+  fit "   a more portable machine" $((cols - 22))
+  L+=("  $RED█▀█ $ORANGE█ ▀ █ $AMBER█▀▀ $ORANGE█ ▀ █$BG $DIM$F")
+  ((gap)) && L+=("$blank")
+  L+=("$rule")
+
+  # Status cards, in fixed columns.
+  local avail=$((cols - 4))
+  local -a cw=($((avail * 34 / 100)) $((avail * 16 / 100)) $((avail * 18 / 100)))
+  cw+=($((avail - cw[0] - cw[1] - cw[2])))
+  local -a lab=() val=() vc=()
+  if [[ $configured == no ]]; then
+    lab=("STATUS" "" "" ""); val=("not set up yet" "" "" ""); vc=("$ORANGE" "$FG" "$FG" "$FG")
+  else
+    lab=("LAST BACKUP" "SNAPSHOTS" "LATEST SIZE" "SCHEDULE")
+    local st="" n="" when="" ago="" size=""
+    [[ -f "$tmp/status" ]] && IFS=$'\t' read -r st n when ago size < "$tmp/status"
+    local sp="${spin[tick % ${#spin[@]}]}"
+    case "$st" in
+      ok)    val=("$when · $ago" "$n" "$size"); vc=("$FG" "$FG" "$FG") ;;
+      empty) val=("none yet" "0" "–"); vc=("$ORANGE" "$FG" "$FG") ;;
+      error) val=("can't reach storage" "–" "–"); vc=("$RED" "$DIM" "$DIM") ;;
+      *)     val=("$sp" "$sp" "$sp"); vc=("$ORANGE" "$ORANGE" "$ORANGE") ;;
+    esac
+    val+=("$timers_text")
+    if [[ $timers_on == yes ]]; then vc+=("$AMBER"); else vc+=("$DIM"); fi
+  fi
+  local a="  " b="  " i
+  for i in 0 1 2 3; do
+    fit "${lab[i]}" "${cw[i]}"; a+="$DIM$F"
+    fit "${val[i]}" $((cw[i] - 2)); b+="${vc[i]}$F  "
+  done
+  fit "" 2; a+="$F"; b+="$BG$F"
+  ((gap)) && L+=("$blank")
+  L+=("$a" "$b")
+  ((gap)) && L+=("$blank")
+  L+=("$rule")
+
+  # Body: menu on the left, panel on the right.
+  ph=$((rows - ${#L[@]} - 2))       # leaves room for the footer
+  pw=$((cols - MENU_W - 1))
+  PANEL=()
+  pl "" ""
+  if [[ $mode == menu ]]; then panel_describe; else panel_job; fi
+  while ((${#PANEL[@]} < ph)); do pl "" ""; done
+
+  local r label act m
+  for ((r = 0; r < ph; r++)); do
+    i=$((r - 1))
+    if ((i >= 0 && i < ${#items[@]})); then
+      label="${items[i]}" act="${acts[i]}"
+      if [[ -z "$act" ]]; then
+        fit "  $label" "$MENU_W"; m="$DIM$F"
+      elif ((i == sel)); then
+        fit " $label" $((MENU_W - 2))
+        if [[ $mode == menu ]]; then m="$RED▌$SEL_BG$BOLD$ORANGE$F$BG "
+        else m="$RED▌$SEL_BG$FG$F$BG "; fi
+      else
+        fit "  $label" "$MENU_W"
+        if [[ $mode == menu ]]; then m="$FG$F"; else m="$FAINT$F"; fi
+      fi
+    else
+      m="${SPACES:0:MENU_W}"
+    fi
+    L+=("$m$BG$FAINT│$BG${PANEL[r]:-}$BG")
+  done
+
+  # Footer: the keys that work right now.
+  L+=("$rule")
+  case $mode in
+    menu)    footer_keys "↑↓|move" "enter|select" "q|quit" ;;
+    input)   footer_keys "enter|ok" "esc|cancel" ;;
+    confirm) footer_keys "y|yes" "n|no" ;;
+    run)     if [[ -n "$job_pid" ]]; then footer_keys "x|cancel" "↑↓|scroll"
+             else footer_keys "esc|back" "↑↓|scroll" "q|quit"; fi ;;
+  esac
+  local keys="$F" path
+  path="$(short_path "$BACKUP_DIR")"
+  fit "" $((cols - FK - ${#path} - 2))
+  L+=("$keys$F$FAINT$path  ")
+
+  for ((r = 0; r < ${#L[@]} && r < rows; r++)); do
+    o+="${E}[$((r + 1));1H${L[r]}$BG"
+  done
+  printf '%s' "$o"
+}
+
+# --- Main loop -------------------------------------------------------------
+load
+build_menu
+enter_ui
+dirty=1 was_animating=no
+while true; do
+  poll_job
+  animating=no
+  [[ -n "$job_pid" ]] && animating=yes
+  [[ $configured == yes && ! -f "$tmp/status" ]] && animating=yes
+  # Redraw when fresh status arrives from the background.
+  status_now=""; [[ -f "$tmp/status" ]] && IFS= read -r status_now < "$tmp/status"
+  [[ "$status_now" != "${status_seen:-}" ]] && { dirty=1; status_seen="$status_now"; }
+  if ((dirty || full)) || [[ $animating == yes || $was_animating == yes ]]; then
+    draw; dirty=0
+  fi
+  was_animating=$animating
+
+  key=""
+  IFS= read -rsn1 -t 0.12 key || { ((tick++)); continue; }
+  if [[ "$key" == "$E" ]]; then
+    rest=""; IFS= read -rsn3 -t 0.02 rest || true
+    # Arrow and page keys start with "[" or "O"; anything else means Esc was pressed.
+    if [[ "$rest" == [\[O]* ]]; then key+="$rest"; fi
+  fi
+  dirty=1
+
+  case $mode in
+    menu)
+      case "$key" in
+        "${E}[A"|k) move -1 ;;
+        "${E}[B"|j) move 1 ;;
+        q|Q) exit 0 ;;
+        "") "${acts[sel]}" ;;
+      esac
+      ;;
+    run)
+      case "$key" in
+        "${E}[A"|k) ((scroll++)) ;;
+        "${E}[B"|j) ((scroll > 0)) && ((scroll--)) ;;
+        "${E}[5~") ((scroll += 10)) ;;
+        "${E}[6~") scroll=$((scroll > 10 ? scroll - 10 : 0)) ;;
+        x|X) cancel_job ;;
+        q|Q) [[ -z "$job_pid" ]] && exit 0 ;;
+        "$E"|""|"${E}[D"|h) [[ -z "$job_pid" ]] && mode=menu ;;
+      esac
+      ;;
+    input)
+      case "$key" in
+        "") mode=run; "$on_submit" "$input" ;;
+        "$E") declined ;;
+        $'\x7f'|$'\b') input="${input%?}" ;;
+        "$E"*) ;;
+        *) [[ "$key" == [[:print:]] ]] && input+="$key" ;;
+      esac
+      ;;
+    confirm)
+      case "$key" in
+        y|Y) mode=run; "$on_yes" ;;
+        n|N|"$E"|"") declined ;;
+      esac
+      ;;
+  esac
+done

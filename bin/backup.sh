@@ -49,6 +49,7 @@ rc=$?
 case $rc in
   0) ;;
   3) echo "warning: some files could not be read; snapshot was still created" >&2; rc=0 ;;
+  130) echo "Backup cancelled; no snapshot was made" >&2; exit 130 ;;
   *) notify "Backup FAILED (restic exit $rc)"; exit $rc ;;
 esac
 
