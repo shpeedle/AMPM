@@ -1,0 +1,1184 @@
+#!/usr/bin/env python3
+"""AMPM's command line, for scripts and AI agents. `bin/ampm <command>` runs it.
+
+Every command takes --json: one JSON document on stdout, progress and logs on stderr.
+Nothing here ever prompts. Commands that delete or overwrite something print what they
+would do and exit 3 unless you pass --yes. `ampm commands --json` describes them all.
+
+The work is done by the bash scripts next to this file, so the dashboard, the scripts
+and this CLI always behave the same.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+BIN = os.path.dirname(os.path.realpath(__file__))
+REPO = os.path.dirname(BIN)
+LIB = os.path.join(BIN, "lib.sh")
+HOME = os.path.expanduser("~")
+AMPM_CONF = os.environ.get("AMPM_CONF") or os.path.join(HOME, ".config", "ampm")
+LEGACY = "-legacy"
+
+try:
+    with open(os.path.join(REPO, "VERSION")) as f:
+        VERSION = f.read().strip()
+except OSError:
+    VERSION = "unknown"
+
+# Exit codes. 10 and 12 are restic's own, passed through.
+EXIT = {
+    "ok": 0, "failed": 1, "usage": 2, "confirmation_required": 3, "not_found": 4,
+    "not_configured": 5, "no_repository": 10, "repository_locked": 11,
+    "wrong_password": 12, "cancelled": 130,
+}
+RESTIC_CODES = {10: "no_repository", 11: "repository_locked", 12: "wrong_password", 130: "cancelled"}
+
+
+class Fail(Exception):
+    """A failure to report: a code from EXIT, a message, a hint and any extra data."""
+
+    def __init__(self, code, message, hint=None, **data):
+        super().__init__(message)
+        self.code, self.message, self.hint, self.data = code, message, hint, data
+
+
+def log(*parts):
+    print(*parts, file=sys.stderr, flush=True)
+
+
+# --- Running the bash side -------------------------------------------------------
+
+
+def bash(script, *args, env=None, check=True):
+    """Run `script` with lib.sh sourced; $1.. are args. Returns stdout.
+    A die() in lib.sh becomes a Fail with its message."""
+    e = dict(os.environ, AMPM_LIB=LIB, **(env or {}))
+    r = subprocess.run(["bash", "-c", 'source "$AMPM_LIB"; ' + script, "ampm", *args],
+                       capture_output=True, text=True, env=e)
+    if check and r.returncode != 0:
+        raise lib_failure(r.stderr, r.returncode)
+    return r.stdout
+
+
+def lib_failure(stderr, rc=1):
+    lines = [l for l in stderr.strip().splitlines() if l.strip()]
+    msg = lines[-1] if lines else f"failed (exit {rc})"
+    msg = re.sub(r"^error: ", "", msg)
+    if "no storage set up yet" in msg:
+        return Fail("not_configured", "no storage is set up yet",
+                    "add one: ampm storage add NAME --type r2|s3|local|other ... (see ampm storage add --help)")
+    if "there's no storage called" in msg:
+        return Fail("not_found", msg, "list them: ampm storage list")
+    return Fail(RESTIC_CODES.get(rc, "failed"), msg)
+
+
+def script(name, *args, env=None, capture=False):
+    """Run bin/NAME. Its stdout goes to our stderr (logs), unless capture=True."""
+    e = dict(os.environ, **(env or {}))
+    r = subprocess.run([os.path.join(BIN, name), *args], env=e, text=True,
+                       stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE if capture else sys.stderr,
+                       stderr=subprocess.PIPE if capture else None)
+    return r
+
+
+def restic_env(storage=None):
+    """The environment restic needs for a storage (secrets included; never printed)."""
+    env = {"AMPM_STORAGE": storage} if storage else None
+    out = bash("load_env >&2; env -0", env=env)
+    return dict(kv.split("=", 1) for kv in out.split("\0") if "=" in kv)
+
+
+def restic(env, *args, check=True):
+    """Run restic and return its stdout. Failures become a Fail with restic's message."""
+    r = subprocess.run(["restic", *args], env=env, capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL)
+    if check and r.returncode != 0:
+        raise restic_failure(r.returncode, r.stderr)
+    return r.stdout
+
+
+def restic_failure(rc, stderr=""):
+    code = RESTIC_CODES.get(rc, "failed")
+    lines = [l for l in (stderr or "").strip().splitlines() if l.strip()]
+    msg = {
+        "no_repository": "there's no repository in this storage yet",
+        "wrong_password": "wrong password for this repository",
+        "repository_locked": "the repository is locked by another restic process",
+        "cancelled": "cancelled",
+    }.get(code) or (re.sub(r"^Fatal: ", "", lines[-1]) if lines else f"restic failed (exit {rc})")
+    hint = {
+        "no_repository": "create it: ampm storage init NAME",
+        "wrong_password": "fix the password in bin/ampm > Storage, or remove and re-add the storage",
+        "repository_locked": "wait for the other backup or clean-up to finish; if none is running: bin/rs unlock",
+    }.get(code)
+    return Fail(code, msg, hint)
+
+
+def json_lines(text):
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                yield json.loads(line)
+            except ValueError:
+                pass
+
+
+def use_storage(name):
+    """Make every bash call and script use this storage (the --storage option)."""
+    if name:
+        if name not in {s["name"] for s in storages()}:
+            raise Fail("not_found", f"there's no storage called '{name}'", "list them: ampm storage list")
+        os.environ["AMPM_STORAGE"] = LEGACY if name == "old-style" else name
+
+
+# --- Shared data -------------------------------------------------------------------
+
+
+def settings():
+    keys = ["KEEP_LAST", "KEEP_DAILY", "KEEP_WEEKLY", "KEEP_MONTHLY", "KEEP_YEARLY",
+            "CHECK_SUBSET", "BACKUP_SCHEDULE", "PRUNE_SCHEDULE", "USE_DEFAULT_LISTS", "NOTIFY", "STORAGE"]
+    out = bash('load_settings; for k in "$@"; do printf "%s\\0" "${!k}"; done; '
+               'printf "%s\\0%s\\0" "$(keep_name)" "$(keep_plain)"', *keys)
+    vals = out.split("\0")
+    s = dict(zip([k.lower() for k in keys], vals))
+    for k in ["keep_last", "keep_daily", "keep_weekly", "keep_monthly", "keep_yearly"]:
+        s[k] = int(s[k]) if s[k].isdigit() else s[k]
+    s["keep"], s["keep_plain"] = vals[len(keys)], vals[len(keys) + 1]
+    return s
+
+
+def mask(repo):
+    return re.sub(r"(//[^:/@]+):[^@]*@", r"\1:***@", repo or "")
+
+
+def storages():
+    """Every storage, without secrets."""
+    out = bash(r'''
+      load_settings; cur="$(current_storage)"; targets=" $(backup_targets | tr '\n' ' ') "
+      if has_legacy; then
+        r="$( set -a; source "$RESTIC_CONF/env" >/dev/null 2>&1; printf %s "${RESTIC_REPOSITORY:-}" )"
+        h="$( set -a; source "$RESTIC_CONF/env" >/dev/null 2>&1; printf %s "${RESTIC_HOST:-main}" )"
+        printf '%s\0' old-style legacy "$r" "old-style credentials" "$h" \
+          "$([[ -z $cur ]] && echo yes || echo no)" "$([[ $targets == *" $LEGACY "* ]] && echo yes || echo no)" file
+      fi
+      while read -r n; do
+        read_storage "$n"
+        printf '%s\0' "$n" "$ST_KIND" "$(storage_repository)" "$(storage_label)" "$ST_BACKUP_NAME" \
+          "$([[ $n == "$cur" ]] && echo yes || echo no)" "$([[ $ST_BACKUP_HERE != no ]] && echo yes || echo no)" "$ST_SECRETS"
+      done < <(storage_names)
+    ''')
+    f = out.split("\0")[:-1]
+    res = []
+    for i in range(0, len(f), 8):
+        n, kind, repo, label, bname, cur, here, sec = f[i:i + 8]
+        res.append({"name": n, "type": kind, "label": label, "repository": mask(repo),
+                    "backup_name": bname, "current": cur == "yes", "backup_here": here == "yes",
+                    "secrets": "keyring" if sec == "keyring" else "file"})
+    return res
+
+
+def backup_targets(to=None):
+    if to:
+        names = [t.strip() for t in to.split(",") if t.strip()]
+        known = {s["name"] for s in storages()}
+        for n in names:
+            if n not in known:
+                raise Fail("not_found", f"there's no storage called '{n}'", "list them: ampm storage list")
+        return names
+    if os.environ.get("AMPM_STORAGE"):
+        n = os.environ["AMPM_STORAGE"]
+        return ["old-style" if n == LEGACY else n]
+    names = [("old-style" if n == LEGACY else n) for n in bash("load_settings; backup_targets").split()]
+    if not names:
+        raise Fail("not_configured", 'no storage is set to "back up here"',
+                   "pick one: ampm storage here NAME on, or pass --to NAME")
+    return names
+
+
+def target_env(name):
+    return {"AMPM_STORAGE": LEGACY if name == "old-style" else name}
+
+
+def snapshot_info(s):
+    summ = s.get("summary") or {}
+    return {
+        "id": s.get("short_id") or s["id"][:8], "full_id": s["id"], "time": s["time"],
+        "backup_name": s.get("hostname"), "paths": s.get("paths", []), "tags": s.get("tags", []),
+        "size": summ.get("total_bytes_processed"), "files": summ.get("total_files_processed"),
+        "added": summ.get("data_added"),
+    }
+
+
+def old_home(snap):
+    """The home folder a snapshot was taken from (restore.sh's rule)."""
+    return os.path.commonpath([os.path.dirname(p) for p in snap["paths"]])
+
+
+def find_snapshot(env, sid):
+    e = dict(env)
+    if sid != "latest":
+        e.pop("RESTIC_HOST", None)   # restic refuses a host filter with an explicit ID
+    r = subprocess.run(["restic", "snapshots", "--json", "--no-lock", sid], env=e,
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if r.returncode in RESTIC_CODES:
+        raise restic_failure(r.returncode, r.stderr)
+    try:
+        snaps = json.loads(r.stdout or "[]")
+    except ValueError:
+        snaps = []
+    if snaps:
+        return snaps[-1]
+    if r.returncode == 0 or re.search(r"no matching ID|invalid|not found|no snapshot", r.stderr, re.I):
+        raise Fail("not_found", f"no snapshot matches '{sid}'", "list them: ampm snapshots")
+    raise restic_failure(r.returncode, r.stderr)
+
+
+def human_size(n):
+    if n is None:
+        return "–"
+    for unit in ["B", "KB", "MB", "GB", "TB"]:
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def timers():
+    if not shutil.which("systemctl"):
+        return {"available": False, "on": False}
+    r = subprocess.run(["systemctl", "--user", "is-enabled", "restic-backup.timer"],
+                       capture_output=True, text=True)
+    on = r.returncode == 0
+    nxt = None
+    if on:
+        r = subprocess.run(["systemctl", "--user", "show", "restic-backup.timer", "-p",
+                            "NextElapseUSecRealtime", "--value"], capture_output=True, text=True)
+        nxt = r.stdout.strip() or None
+    return {"available": True, "on": on, "next_backup": nxt}
+
+
+# --- Commands ----------------------------------------------------------------------
+# Each returns (data, message): data is the JSON result, message the human summary.
+
+
+def cmd_status(a):
+    if bash("is_configured && echo yes || echo no").strip() != "yes":
+        return ({"configured": False, "hint": "add a storage: ampm storage add --help"},
+                "AMPM isn't set up yet. Add a storage: ampm storage add --help")
+    s = settings()
+    data = {"configured": True, "version": VERSION, "storages": storages(),
+            "settings": {k: s[k] for k in ["keep", "keep_plain", "check_subset", "backup_schedule",
+                                           "prune_schedule", "use_default_lists", "notify"]},
+            "schedule": timers()}
+    cur = next((x for x in data["storages"] if x["current"]), None)
+    data["current_storage"] = cur["name"] if cur else None
+    try:
+        env = restic_env()
+        snaps = json.loads(restic(env, "snapshots", "--json", "--no-lock") or "[]")
+        snaps.sort(key=lambda x: x["time"])
+        data["backup_name"] = env.get("RESTIC_HOST")
+        data["snapshots"] = len(snaps)
+        data["last_backup"] = snapshot_info(snaps[-1]) if snaps else None
+        data["repository_ok"] = True
+    except Fail as f:
+        data["repository_ok"] = False
+        data["repository_error"] = {"code": f.code, "message": f.message, "hint": f.hint}
+    lines = [f"Storage      {cur['name'] + ' · ' + cur['label'] if cur else '–'}"]
+    if data["repository_ok"]:
+        lb = data["last_backup"]
+        lines += [f"Backup name  {data['backup_name']}",
+                  f"Snapshots    {data['snapshots']}",
+                  f"Last backup  {lb['time'][:16].replace('T', ' ') + ' · ' + human_size(lb['size']) if lb else 'never'}"]
+    else:
+        lines.append(f"Problem      {data['repository_error']['message']}")
+    t = data["schedule"]
+    lines += [f"Keep         {s['keep']} ({s['keep_plain']})",
+              f"Schedule     {'on: backup ' + s['backup_schedule'] + ', clean-up ' + s['prune_schedule'] if t['on'] else 'off'}"]
+    return data, "\n".join(lines)
+
+
+def cmd_snapshots(a):
+    env = restic_env()
+    if a.all:
+        env.pop("RESTIC_HOST", None)
+    snaps = json.loads(restic(env, "snapshots", "--json", "--no-lock") or "[]")
+    snaps.sort(key=lambda x: x["time"])
+    items = [snapshot_info(s) for s in snaps]
+    data = {"backup_name": None if a.all else env.get("RESTIC_HOST"), "snapshots": items}
+    if not items:
+        return data, "No snapshots yet."
+    rows = [f"{s['id']}  {s['time'][:16].replace('T', ' ')}  {s['backup_name']:<10} {human_size(s['size']):>9}"
+            for s in items]
+    return data, "\n".join(["ID        Time              Name          Size"] + rows)
+
+
+def snap_path(snap, path):
+    """A path inside a snapshot: absolute, or relative to the home folder it was taken from."""
+    home = old_home(snap)
+    if not path:
+        return home
+    p = path
+    for pre in ("~/", "$HOME/", HOME + "/"):
+        if p.startswith(pre):
+            p = p[len(pre):]
+    if p.startswith("/"):
+        return p.rstrip("/") or "/"
+    return os.path.normpath(os.path.join(home, p))
+
+
+def cmd_ls(a):
+    env = restic_env()
+    snap = find_snapshot(env, a.snapshot)
+    e = dict(env)
+    e.pop("RESTIC_HOST", None)
+    path = snap_path(snap, a.path)
+    args = ["ls", "--json", "--no-lock", snap["id"], path] + (["--recursive"] if a.recursive else [])
+    nodes = [n for n in json_lines(restic(e, *args)) if n.get("struct_type") == "node"]
+    nodes = [n for n in nodes if n.get("path") != path]
+    total = len(nodes)
+    nodes = nodes[:a.limit]
+    items = [{"path": n["path"], "type": n["type"], "size": n.get("size"), "mtime": n.get("mtime")} for n in nodes]
+    data = {"snapshot": snap.get("short_id"), "home": old_home(snap), "path": path, "entries": items,
+            "total": total, "truncated": total > len(items)}
+    if not items:
+        return data, f"Nothing at {path} in snapshot {snap.get('short_id')}."
+    rows = [f"{'d' if i['type'] == 'dir' else '-'} {human_size(i['size']) if i['type'] != 'dir' else '':>9}  {i['path']}"
+            for i in items]
+    if data["truncated"]:
+        rows.append(f"… {total - len(items)} more (raise --limit)")
+    return data, "\n".join(rows)
+
+
+def cmd_find(a):
+    env = restic_env()
+    args = ["find", "--json", "--no-lock"]
+    if a.snapshot:
+        env.pop("RESTIC_HOST", None)
+        for s in a.snapshot:
+            args += ["--snapshot", s]
+    args += a.pattern
+    out = restic(env, *args).strip()
+    groups = json.loads(out) if out.startswith("[") else []
+    matches, total = [], 0
+    for g in groups:
+        for m in g.get("matches") or []:
+            total += 1
+            if len(matches) < a.limit:
+                matches.append({"snapshot": g.get("snapshot", "")[:8], "path": m.get("path"),
+                                "type": m.get("type"), "size": m.get("size"), "mtime": m.get("mtime")})
+    data = {"matches": matches, "total": total, "truncated": total > len(matches)}
+    if not matches:
+        return data, "No matches."
+    rows = [f"{m['snapshot']}  {m['path']}" for m in matches]
+    if data["truncated"]:
+        rows.append(f"… {total - len(matches)} more (raise --limit)")
+    return data, "\n".join(rows)
+
+
+def cmd_backup(a):
+    targets = backup_targets(a.to)
+    results, worst = [], 0
+    for t in targets:
+        log(f"→ Backing up to '{t}'" + (" (dry run)" if a.dry_run else ""))
+        args = ["--json"] + (["--dry-run"] if a.dry_run else []) + (["--keep", str(a.keep)] if a.keep else [])
+        r = script("backup.sh", *args, env=target_env(t), capture=True)
+        sys.stderr.write(r.stderr)
+        summ = next((m for m in json_lines(r.stdout) if m.get("message_type") == "summary"), None)
+        res = {"storage": t, "ok": r.returncode == 0}
+        if summ:
+            res.update({"snapshot": (summ.get("snapshot_id") or "")[:8] or None,
+                        "files_new": summ.get("files_new"), "files_changed": summ.get("files_changed"),
+                        "files_unmodified": summ.get("files_unmodified"),
+                        "data_added": summ.get("data_added"), "total_files": summ.get("total_files_processed"),
+                        "total_bytes": summ.get("total_bytes_processed"),
+                        "seconds": round(summ.get("total_duration") or 0, 1)})
+        if r.returncode != 0:
+            f = restic_failure(r.returncode, r.stderr)
+            res["error"] = {"code": f.code, "message": f.message, "hint": f.hint}
+            worst = max(worst, r.returncode)
+        results.append(res)
+    data = {"dry_run": a.dry_run, "results": results}
+    if worst:
+        failed = [x["storage"] for x in results if not x["ok"]]
+        raise Fail(results[[x["storage"] for x in results].index(failed[0])]["error"]["code"],
+                   f"backup failed for {', '.join(failed)}", None, **data)
+    lines = []
+    for x in results:
+        verb = "Would back up" if a.dry_run else "Backed up"
+        snap = "" if a.dry_run or not x.get("snapshot") else f" as {x['snapshot']}"
+        lines.append(f"✓ {verb} {x.get('total_files')} files to '{x['storage']}'{snap}: "
+                     f"{x.get('files_new')} new, {x.get('files_changed')} changed, {human_size(x.get('data_added'))} added")
+    return data, "\n".join(lines)
+
+
+def norm_rel(path):
+    p = path
+    for pre in ("~/", "$HOME/", HOME + "/"):
+        if p.startswith(pre):
+            p = p[len(pre):]
+    return p
+
+
+def cmd_restore(a):
+    env = restic_env()
+    snap = find_snapshot(env, a.snapshot)
+    home = old_home(snap)
+    target = os.path.abspath(os.path.expanduser(a.target)) if a.target else HOME
+    includes = []
+    for p in a.path or []:
+        rel = norm_rel(p)
+        if rel.startswith(home + "/"):
+            rel = rel[len(home) + 1:]
+        if rel.startswith("/") or rel.startswith(".."):
+            raise Fail("usage", f"--path {p} isn't inside the backed-up home folder ({home})",
+                       "use a path relative to the home folder, like Documents/report.pdf")
+        includes += ["--include", "/" + rel.strip("/")]
+    e = dict(env)
+    e.pop("RESTIC_HOST", None)
+    base = ["restore", f"{snap['id']}:{home}", "--target", target, "--json"] + includes
+    plan = {"snapshot": snap.get("short_id"), "time": snap["time"], "from": home, "target": target,
+            "paths": a.path or ["(everything)"]}
+    summ = next((m for m in json_lines(restic(e, *base, "--dry-run")) if m.get("message_type") == "summary"), {})
+    # restic counts folders as files; "skipped" ones are already identical in the target.
+    plan.update({"to_write": summ.get("files_restored") or 0, "bytes_to_write": summ.get("bytes_restored") or 0,
+                 "already_the_same": summ.get("files_skipped") or 0})
+    if a.path and not plan["to_write"] + plan["already_the_same"]:
+        raise Fail("not_found", "none of those paths are in the snapshot", "look first: ampm ls SNAPSHOT [PATH]", plan=plan)
+    nonempty = os.path.isdir(target) and bool(os.listdir(target))
+    if a.dry_run:
+        return {"dry_run": True, "plan": plan}, (
+            f"Would restore from snapshot {plan['snapshot']}: {home} → {target}\n"
+            f"  {plan['to_write']} files and folders to write ({human_size(plan['bytes_to_write'])}), "
+            f"{plan['already_the_same']} already the same")
+    if not plan["to_write"]:
+        return {"dry_run": False, "plan": plan, "files_restored": 0, "files_unchanged": plan["already_the_same"],
+                "bytes_restored": 0}, f"✓ Nothing to restore: {target} already matches the snapshot"
+    if nonempty and not a.yes:
+        raise Fail("confirmation_required",
+                   f"restoring writes {plan['to_write']} files and folders ({human_size(plan['bytes_to_write'])}) "
+                   f"into {target}; files with the same names are overwritten",
+                   "run again with --yes to restore", plan=plan)
+    os.makedirs(target, exist_ok=True)
+    log(f"→ Restoring snapshot {plan['snapshot']} into {target}")
+    r = subprocess.run(["restic", *base], env=e, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if r.returncode != 0:
+        sys.stderr.write(r.stderr)
+        raise restic_failure(r.returncode, r.stderr)
+    summ = next((m for m in json_lines(r.stdout) if m.get("message_type") == "summary"), {})
+    data = {"dry_run": False, "plan": plan, "files_restored": summ.get("files_restored"),
+            "files_unchanged": summ.get("files_skipped"), "bytes_restored": summ.get("bytes_restored")}
+    return data, (f"✓ Restored {data['files_restored']} files and folders into {target} "
+                  f"({data['files_unchanged'] or 0} were already the same)")
+
+
+def sha256(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def same_time(a, b):
+    """restic and the filesystem print mtimes differently; compare to the second."""
+    from datetime import datetime
+    try:
+        ta = datetime.fromisoformat(re.sub(r"(\.\d{6})\d*", r"\1", a).replace("Z", "+00:00"))
+        return abs(ta.timestamp() - b) < 1
+    except (ValueError, TypeError):
+        return False
+
+
+def cmd_verify(a):
+    """A restore drill that never touches the home folder."""
+    import random
+    import tempfile
+    import time
+    start = time.time()
+    env = restic_env()
+    snap = find_snapshot(env, a.snapshot)
+    e = dict(env)
+    e.pop("RESTIC_HOST", None)
+    home = old_home(snap)
+    data = {"snapshot": snap.get("short_id"), "time": snap["time"], "storage": next(
+        (x["name"] for x in storages() if x["current"]), None)}
+
+    log("→ Checking the repository's structure" + (f" and re-reading {a.read_data} of its data" if a.read_data else ""))
+    args = ["check"] + ([f"--read-data-subset={a.read_data}"] if a.read_data else [])
+    r = subprocess.run(["restic", *args], env=e, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    data["repository_check"] = "ok" if r.returncode == 0 else "failed"
+    if r.returncode != 0:
+        sys.stderr.write(r.stderr)
+        if r.returncode in RESTIC_CODES:
+            raise restic_failure(r.returncode, r.stderr)
+        raise Fail("failed", "restic check found problems in the repository",
+                   "see the log above; restic's docs explain how to repair: https://restic.readthedocs.io/en/stable/077_troubleshooting.html", **data)
+
+    log(f"→ Picking up to {a.files} random files from snapshot {data['snapshot']}")
+    files = [n for n in json_lines(restic(e, "ls", "--json", "--no-lock", snap["id"]))
+             if n.get("struct_type") == "node" and n.get("type") == "file" and n["path"].startswith(home + "/")]
+    if not files:
+        raise Fail("not_found", f"snapshot {data['snapshot']} has no files", **data)
+    sample = random.sample(files, min(a.files, len(files)))
+    data["files_in_snapshot"] = len(files)
+
+    with tempfile.TemporaryDirectory(prefix="ampm-verify-") as tmp:
+        log("→ Restoring them into a temporary folder and verifying their contents")
+        inc = [x for n in sample for x in ("--include", "/" + os.path.relpath(n["path"], home))]
+        r = subprocess.run(["restic", "restore", f"{snap['id']}:{home}", "--target", tmp, "--verify", *inc],
+                           env=e, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        if r.returncode != 0:
+            sys.stderr.write(r.stderr)
+            raise Fail("failed", "restoring the sample failed; see the log above", **data)
+        results, problems = [], []
+        for n in sample:
+            rel = os.path.relpath(n["path"], home)
+            got = os.path.join(tmp, rel)
+            item = {"path": rel, "size": n.get("size")}
+            if not os.path.isfile(got):
+                item["result"] = "missing"
+            elif os.path.getsize(got) != (n.get("size") or 0):
+                item["result"] = "wrong_size"
+            else:
+                item["result"] = "restored"
+                live = os.path.join(HOME, rel)
+                # Unchanged since the backup? Then the restored copy must be identical.
+                try:
+                    st = os.stat(live)
+                    if st.st_size == n.get("size") and same_time(n.get("mtime"), st.st_mtime):
+                        item["result"] = "identical" if sha256(got) == sha256(live) else "differs_from_home"
+                except OSError:
+                    pass
+            if item["result"] in ("missing", "wrong_size", "differs_from_home"):
+                problems.append(item)
+            results.append(item)
+    data.update({"files_checked": len(results),
+                 "restored_ok": sum(1 for x in results if x["result"] in ("restored", "identical")),
+                 "compared_with_home": sum(1 for x in results if x["result"] in ("identical", "differs_from_home")),
+                 "problems": problems, "files": results, "seconds": round(time.time() - start, 1)})
+    if problems:
+        raise Fail("failed", f"{len(problems)} of {len(results)} sampled files didn't restore correctly",
+                   "run ampm verify again; if it keeps failing, run restic check --read-data (bin/rs check --read-data)", **data)
+    return data, (f"✓ The repository is consistent.\n"
+                  f"✓ {data['restored_ok']} random files from snapshot {data['snapshot']} restored correctly.\n"
+                  f"✓ {data['compared_with_home']} of them match your files byte for byte. ({data['seconds']}s)")
+
+
+def cmd_forget(a):
+    env = restic_env()
+    env.pop("RESTIC_HOST", None)
+    snaps = [find_snapshot(env, i) for i in a.ids]
+    plan = [snapshot_info(s) for s in snaps]
+    if a.dry_run:
+        return {"dry_run": True, "would_delete": plan}, "Would delete:\n" + "\n".join(
+            f"  {s['id']}  {s['time'][:16].replace('T', ' ')}  {s['backup_name']}" for s in plan)
+    if not a.yes:
+        raise Fail("confirmation_required", f"this permanently deletes {len(plan)} snapshot(s)",
+                   "run again with --yes to delete them", would_delete=plan)
+    log(f"→ Deleting {', '.join(s['id'] for s in plan)} and freeing their space")
+    r = subprocess.run(["restic", "forget", *[s["full_id"] for s in plan], "--prune"], env=env,
+                       stdout=sys.stderr, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
+    if r.returncode != 0:
+        sys.stderr.write(r.stderr)
+        raise restic_failure(r.returncode, r.stderr)
+    return {"deleted": plan}, f"✓ Deleted {len(plan)} snapshot(s)"
+
+
+def prune_policy():
+    s = settings()
+    pol = []
+    for rule in ["last", "daily", "weekly", "monthly", "yearly"]:
+        n = s[f"keep_{rule}"]
+        if not isinstance(n, int):
+            raise Fail("failed", f"KEEP_{rule.upper()} must be a number, got '{n}'", "ampm config set keep '1 year'")
+        if n:
+            pol += [f"--keep-{rule}", str(n)]
+    if not pol:
+        raise Fail("failed", "every KEEP_* setting is 0; that would delete all snapshots", "ampm config set keep '1 year'")
+    return pol, s
+
+
+def cmd_prune(a):
+    pol, s = prune_policy()
+    plans = []
+    for t in backup_targets():
+        env = restic_env(target_env(t)["AMPM_STORAGE"])
+        env.pop("RESTIC_HOST", None)
+        out = restic(env, "forget", "--json", "--dry-run", "--group-by", "host,tags", *pol)
+        groups = json.loads(out.strip() or "[]") if out.strip().startswith("[") else []
+        keep = [x for g in groups for x in (g.get("keep") or [])]
+        remove = [x for g in groups for x in (g.get("remove") or [])]
+        plans.append({"storage": t, "keep": len(keep),
+                      "remove": [snapshot_info(x) for x in sorted(remove, key=lambda x: x["time"])]})
+    n = sum(len(p["remove"]) for p in plans)
+    policy = {"keep": s["keep"], "keep_plain": s["keep_plain"]}
+    text = "\n".join(f"'{p['storage']}': keeps {p['keep']}, deletes {len(p['remove'])}"
+                     + "".join(f"\n  {x['id']}  {x['time'][:16].replace('T', ' ')}  {x['backup_name']}" for x in p["remove"])
+                     for p in plans)
+    if a.dry_run or n == 0:
+        return {"dry_run": a.dry_run, "policy": policy, "plans": plans, "deleted": 0}, (
+            text if n else "✓ Nothing to clean up: the retention policy keeps every snapshot.")
+    if not a.yes:
+        raise Fail("confirmation_required", f"clean-up permanently deletes {n} snapshot(s)",
+                   "run again with --yes to delete them", policy=policy, plans=plans)
+    worst = 0
+    for p in plans:
+        if not p["remove"]:
+            continue
+        log(f"→ Cleaning up '{p['storage']}'")
+        r = script("prune.sh", env=target_env(p["storage"]))
+        p["ok"] = r.returncode == 0
+        worst = worst or r.returncode
+    data = {"dry_run": False, "policy": policy, "plans": plans, "deleted": n}
+    if worst:
+        raise restic_failure(worst) if worst in RESTIC_CODES else Fail(
+            "failed", "clean-up or the data check after it failed; see the log above", **data)
+    return data, f"✓ Deleted {n} snapshot(s)\n{text}"
+
+
+# --- storage -----------------------------------------------------------------------
+
+
+def cmd_storage_list(a):
+    items = storages()
+    if not items:
+        return {"storages": []}, "No storage yet. Add one: ampm storage add --help"
+    rows = [f"{'*' if s['current'] else ' '}{'+' if s['backup_here'] else ' '} {s['name']:<12} {s['label']:<40} backup name: {s['backup_name']}"
+            for s in items]
+    return {"storages": items}, "\n".join(rows) + "\n(* current, + backed up to by default)"
+
+
+def storage_check(name):
+    r = script("storage.sh", "check", name, capture=True)
+    return {0: "connected", 10: "no_repository", 12: "wrong_password"}.get(r.returncode, "unreachable"), r
+
+
+def cmd_storage_add(a):
+    env = {}
+    if a.password_stdin:
+        pw = sys.stdin.readline().rstrip("\n")
+        if not pw:
+            raise Fail("usage", "--password-stdin got an empty password")
+        env["AMPM_PASSWORD"] = pw
+    args = ["add", a.name, "--type", a.type]
+    for opt in ["account", "bucket", "endpoint", "region", "path", "repository", "backup_name", "backup_here"]:
+        v = getattr(a, opt)
+        if v:
+            args += ["--" + opt.replace("_", "-"), v]
+    r = script("storage.sh", *args, env=env, capture=True)
+    if r.returncode != 0:
+        raise lib_failure(r.stderr)
+    data = {"storage": next((s for s in storages() if s["name"] == a.name), None)}
+    if a.no_check:
+        return data, r.stdout.strip()
+    state, cr = storage_check(a.name)
+    if state == "no_repository" and a.init:
+        ir = script("storage.sh", "init", a.name, capture=True)
+        if ir.returncode != 0:
+            raise Fail("failed", f"saved '{a.name}', but couldn't create its repository",
+                       (ir.stderr or ir.stdout).strip().splitlines()[-1] if (ir.stderr or ir.stdout).strip() else None, **data)
+        state = "initialized"
+    data["connection"] = state
+    msg = r.stdout.strip()
+    if state in ("connected", "initialized"):
+        return data, msg + ("\n✓ Created a new repository in it." if state == "initialized" else "\n✓ Connected.")
+    if state == "no_repository":
+        raise Fail("no_repository", f"saved '{a.name}', but there's no repository in it yet",
+                   f"create one: ampm storage init {a.name} (or add with --init)", **data)
+    if state == "wrong_password":
+        raise Fail("wrong_password", f"saved '{a.name}', but the password doesn't open its repository",
+                   f"ampm storage remove {a.name} --yes, then add it again with the right password", **data)
+    raise Fail("failed", f"saved '{a.name}', but couldn't connect to it", cr.stdout.strip()[-300:] or None, **data)
+
+
+def cmd_storage_simple(a):
+    if a.action == "remove" and not a.yes:
+        raise Fail("confirmation_required", f"this forgets '{a.name}' and its saved password and keys "
+                   "(the backups stored in it are kept)", "run again with --yes")
+    args = [a.action] + ([a.name] if a.name else []) + ([a.state] if getattr(a, "state", None) else [])
+    if a.action == "check":
+        state, r = storage_check(a.name)
+        if state != "connected":
+            f = restic_failure(r.returncode) if r.returncode in RESTIC_CODES else Fail(
+                "failed", f"couldn't reach '{a.name}'", r.stdout.strip()[-300:] or None)
+            if r.returncode == 1 and "no storage called" in (r.stderr or ""):
+                f = lib_failure(r.stderr)
+            raise f
+        return {"storage": a.name, "connection": state}, f"✓ Connected to '{a.name}'."
+    r = script("storage.sh", *args, capture=True)
+    if r.returncode != 0:
+        if a.action == "init" and r.returncode in RESTIC_CODES:
+            raise restic_failure(r.returncode, r.stderr)
+        raise lib_failure(r.stderr or r.stdout, r.returncode)
+    return {"storages": storages()}, r.stdout.strip()
+
+
+# --- config ------------------------------------------------------------------------
+
+CONFIG_KEYS = {
+    "keep": "How long snapshots are kept: '1 week', '1 month', '6 months', '1 year', or a number of days ('30 days' or 30)",
+    "keep_last": "Always keep this many newest snapshots (0 = off)",
+    "keep_daily": "Keep one a day for this many days (0 = off)",
+    "keep_weekly": "Keep one a week for this many weeks (0 = off)",
+    "keep_monthly": "Keep one a month for this many months (0 = off)",
+    "keep_yearly": "Keep one a year for this many years (0 = off)",
+    "check_subset": "Share of stored data re-downloaded and checked after each clean-up, like 2% (0 = skip)",
+    "backup_schedule": "When scheduled backups run (systemd calendar syntax: daily, hourly, 'Mon..Fri 18:00')",
+    "prune_schedule": "When scheduled clean-ups run (systemd calendar syntax)",
+    "use_default_lists": "yes or no: use AMPM's default include/exclude lists",
+    "notify": "yes or no: desktop notification when a scheduled run fails",
+}
+PRESETS = {"1 week": [0, 7, 0, 0, 0], "1 month": [0, 7, 4, 0, 0], "6 months": [0, 7, 4, 6, 0],
+           "1 year": [0, 7, 4, 12, 0]}
+
+
+def cmd_config_get(a):
+    s = settings()
+    data = {k: s[k] for k in CONFIG_KEYS}
+    data["keep_plain"] = s["keep_plain"]
+    if a.key:
+        k = a.key.lower()
+        if k not in data:
+            raise Fail("not_found", f"unknown setting '{a.key}'", "see: ampm config get")
+        return {k: data[k]}, str(data[k])
+    return data, "\n".join(f"{k:<18} {v}" for k, v in data.items())
+
+
+def set_raw(key, value):
+    bash('set_setting "$1" "$2"', key.upper(), str(value))
+
+
+def cmd_config_set(a):
+    k, v = a.key.lower(), a.value.strip()
+    if k not in CONFIG_KEYS:
+        raise Fail("not_found", f"unknown setting '{a.key}'", "settings you can change: " + ", ".join(CONFIG_KEYS))
+    if re.search(r'["$`\\]', v):
+        raise Fail("usage", "quotes, $, ` and \\ can't be used in a setting")
+    before = settings()
+    if k == "keep":
+        m = re.fullmatch(r"(\d{1,5})(?:\s*days?)?", v)
+        if v in PRESETS:
+            vals = PRESETS[v]
+        elif m and int(m.group(1)) > 0:
+            vals = [0, int(m.group(1)), 0, 0, 0]
+        else:
+            raise Fail("usage", f"keep must be one of {', '.join(PRESETS)} or a number of days, like 30")
+        for name, n in zip(["keep_last", "keep_daily", "keep_weekly", "keep_monthly", "keep_yearly"], vals):
+            set_raw(name, n)
+    elif k.startswith("keep_"):
+        if not re.fullmatch(r"\d{1,5}", v):
+            raise Fail("usage", f"{k} must be a whole number (0 turns the rule off)")
+        others = sum(before[x] for x in ["keep_last", "keep_daily", "keep_weekly", "keep_monthly", "keep_yearly"]
+                     if x != k and isinstance(before[x], int))
+        if int(v) == 0 and others == 0:
+            raise Fail("usage", "that would set every keep rule to 0, and clean-up would delete everything")
+        set_raw(k, int(v))
+    elif k == "check_subset":
+        if not re.fullmatch(r"0|\d{1,3}(\.\d+)?%", v) or (v != "0" and float(v[:-1]) > 100):
+            raise Fail("usage", "check_subset must be a percentage from 0% to 100%, like 2%")
+        set_raw(k, v)
+    elif k.endswith("_schedule"):
+        if shutil.which("systemd-analyze") and subprocess.run(
+                ["systemd-analyze", "calendar", v], capture_output=True).returncode != 0:
+            raise Fail("usage", f"'{v}' isn't a schedule systemd understands", "try daily, hourly or 'Mon..Fri 18:00'")
+        set_raw(k, v)
+    else:
+        b = {"yes": "yes", "on": "yes", "true": "yes", "no": "no", "off": "no", "false": "no"}.get(v.lower())
+        if not b:
+            raise Fail("usage", f"{k} must be yes or no")
+        set_raw(k, b)
+    after = settings()
+    data = {k: after[k]} if k != "keep" else {"keep": after["keep"], "keep_plain": after["keep_plain"]}
+    msg = f"✓ {k} = {after[k]}" + (f" ({after['keep_plain']})" if k.startswith("keep") else "")
+    if k.endswith("_schedule") and before[k] != after[k] and timers()["on"]:
+        log("→ Applying the new schedule")
+        r = script("setup.sh", "--timers")
+        data["schedule_applied"] = r.returncode == 0
+        if r.returncode != 0:
+            raise Fail("failed", "saved, but couldn't apply the new schedule", "run: ampm schedule on", **data)
+    return data, msg
+
+
+# --- include / exclude ---------------------------------------------------------------
+
+
+def entries(path):
+    try:
+        with open(path) as f:
+            return [l.rstrip("\r\n") for l in f if l.strip() and not l.lstrip().startswith("#")]
+    except OSError:
+        return []
+
+
+def add_line(path, line):
+    with open(path, "a") as f:
+        f.write(line + "\n")
+
+
+def remove_line(path, line):
+    with open(path) as f:
+        lines = f.readlines()
+    for i, l in enumerate(lines):
+        if l.rstrip("\r\n") == line:
+            del lines[i]
+            break
+    with open(path + ".tmp", "w") as f:
+        f.writelines(lines)
+    os.replace(path + ".tmp", path)
+
+
+def exists_in_home(rel):
+    import glob
+    return bool(glob.glob(os.path.join(HOME, rel)))
+
+
+def list_state(kind):
+    bash("ensure_settings_files >/dev/null")
+    s = settings()
+    mine_file = os.path.join(AMPM_CONF, f"{kind}.txt")
+    user_ex = os.path.join(AMPM_CONF, "excludes.txt")
+    defaults = [] if s["use_default_lists"] == "no" else entries(os.path.join(REPO, "restic", f"{kind}.txt"))
+    off = set(entries(user_ex))
+    d, y = [], []
+    for l in defaults:
+        item = {"pattern": l}
+        if kind == "includes":
+            item["on"] = f"$HOME/{l}" not in off
+            item["exists"] = exists_in_home(l)
+        d.append(item)
+    for l in entries(mine_file):
+        item = {"pattern": l}
+        if kind == "includes":
+            item["exists"] = exists_in_home(l)
+        elif l.startswith("$HOME/") and l[6:] in defaults_raw("includes"):
+            item["turns_off_default"] = l[6:]
+        y.append(item)
+    return {"use_default_lists": s["use_default_lists"] != "no", "defaults": d, "yours": y,
+            "file": mine_file}
+
+
+def defaults_raw(kind):
+    return entries(os.path.join(REPO, "restic", f"{kind}.txt"))
+
+
+def norm_include(v):
+    v = norm_rel(v.strip())
+    if not v or v.startswith("/") or v.startswith(".."):
+        raise Fail("usage", "use a path inside your home folder, like Games/saves or ~/notes")
+    return v
+
+
+def norm_exclude(v):
+    v = v.strip()
+    if not v:
+        raise Fail("usage", "give a pattern, like node_modules, ~/Videos or *.mkv")
+    if v.startswith("~/"):
+        v = "$HOME/" + v[2:]
+    elif v.startswith(HOME + "/"):
+        v = "$HOME/" + v[len(HOME) + 1:]
+    return v
+
+
+def cmd_list(a):
+    kind = a.kind
+    st = list_state(kind)
+    if a.action == "list":
+        def fmt(i):
+            note = []
+            if i.get("on") is False:
+                note.append("off")
+            elif i.get("exists") is False:
+                note.append("not on this machine")
+            if i.get("turns_off_default"):
+                note.append("turns off a default")
+            return f"  {i['pattern']}" + (f"  ({', '.join(note)})" if note else "")
+        text = []
+        if st["yours"]:
+            text += ["Added by you:"] + [fmt(i) for i in st["yours"]]
+        if st["use_default_lists"]:
+            text += ["AMPM defaults:"] + [fmt(i) for i in st["defaults"]]
+        return st, "\n".join(text) or "Nothing."
+    mine = os.path.join(AMPM_CONF, f"{kind}.txt")
+    user_ex = os.path.join(AMPM_CONF, "excludes.txt")
+    v = norm_include(a.pattern) if kind == "includes" else norm_exclude(a.pattern)
+    yours = [i["pattern"] for i in st["yours"]]
+    default_names = [i["pattern"] for i in st["defaults"]]
+    noun = "path" if kind == "includes" else "pattern"
+    if a.action == "add":
+        if kind == "includes" and v in default_names:
+            if f"$HOME/{v}" in entries(user_ex):
+                remove_line(user_ex, f"$HOME/{v}")
+                return {"pattern": v, "changed": True, "default": True}, f"✓ Turned the default {v} back on"
+            return {"pattern": v, "changed": False, "default": True}, f"{v} is already backed up (an AMPM default)"
+        if v in yours:
+            return {"pattern": v, "changed": False}, f"{v} is already in your list"
+        add_line(mine, v)
+        data = {"pattern": v, "changed": True}
+        if kind == "includes":
+            data["exists"] = exists_in_home(v)
+        return data, f"✓ Added {v}" + ("" if data.get("exists", True) else " (it isn't on this machine yet)")
+    # remove
+    if v in yours:
+        remove_line(mine, v)
+        return {"pattern": v, "changed": True}, f"✓ Removed {v}"
+    if kind == "includes" and v in default_names:
+        if f"$HOME/{v}" in entries(user_ex):
+            return {"pattern": v, "changed": False, "default": True}, f"The default {v} is already off"
+        add_line(user_ex, f"$HOME/{v}")
+        return {"pattern": v, "changed": True, "default": True}, f"✓ Turned off the default {v}"
+    if v in default_names:
+        raise Fail("usage", f"{v} is an AMPM default; defaults can't be dropped one by one from the skip list",
+                   "drop them all: ampm config set use_default_lists no")
+    raise Fail("not_found", f"{v} isn't in your {noun} list", f"see: ampm {kind[:-1]} list")
+
+
+# --- schedule ------------------------------------------------------------------------
+
+
+def cmd_schedule(a):
+    s = settings()
+    if a.action == "status":
+        t = timers()
+        data = dict(t, backup_schedule=s["backup_schedule"], prune_schedule=s["prune_schedule"])
+        return data, (f"On: backup {s['backup_schedule']}, clean-up {s['prune_schedule']}" if t["on"] else "Off")
+    if not shutil.which("systemctl"):
+        raise Fail("failed", "scheduled backups need systemd", "run ampm backup from cron instead")
+    r = script("setup.sh", "--timers" if a.action == "on" else "--remove-timers")
+    if r.returncode != 0:
+        raise Fail("failed", f"couldn't turn scheduled backups {a.action}; see the log above")
+    t = timers()
+    return dict(t, backup_schedule=s["backup_schedule"], prune_schedule=s["prune_schedule"]), (
+        f"✓ Scheduled backups are {'on' if t['on'] else 'off'}")
+
+
+# --- commands (self-description) ------------------------------------------------------
+
+
+def describe(parser):
+    """Every command, its arguments and options, from the parser itself."""
+    out = []
+
+    def walk(p, prefix):
+        subs = [x for x in p._actions if isinstance(x, argparse._SubParsersAction)]
+        if subs:
+            for name, sp in subs[0].choices.items():
+                walk(sp, prefix + [name])
+            return
+        args = []
+        for x in p._actions:
+            if isinstance(x, argparse._HelpAction) or x.dest in ("json", "storage", "yes"):
+                continue
+            item = {"name": x.option_strings[-1] if x.option_strings else x.dest,
+                    "help": (x.help or "").replace("%%", "%"), "required": bool(x.required) or not x.option_strings}
+            if x.choices:
+                item["choices"] = list(x.choices)
+            if x.nargs in ("*", "+"):
+                item["repeatable"] = True
+            if not x.option_strings and x.nargs in ("?", "*"):
+                item["required"] = False
+            if isinstance(x, (argparse._StoreTrueAction,)):
+                item["flag"] = True
+            args.append(item)
+        out.append({"command": " ".join(prefix), "summary": p.description, "arguments": args,
+                    "destructive": prefix[0] in ("restore", "forget", "prune") or prefix[-1] == "remove"})
+
+    walk(parser, [])
+    return out
+
+
+def cmd_commands(a):
+    cmds = describe(a.parser)
+    data = {
+        "version": VERSION,
+        "usage": "ampm <command> [options] --json",
+        "global_options": {
+            "--json": "print one JSON document on stdout (or set AMPM_JSON=1); logs go to stderr",
+            "--storage NAME": "use this storage instead of the current one",
+            "--yes": "allow a command to delete or overwrite (without it they exit 3 with a plan)",
+        },
+        "output": {"success": {"ok": True, "...": "command data"},
+                   "failure": {"ok": False, "error": {"code": "one of exit_codes", "message": "...", "hint": "..."}}},
+        "exit_codes": EXIT,
+        "settings": CONFIG_KEYS,
+        "secrets": "never on the command line: AMPM_PASSWORD (or --password-stdin), AMPM_ACCESS_KEY_ID, AMPM_SECRET_ACCESS_KEY",
+        "commands": cmds,
+    }
+    width = max(len(c["command"]) for c in cmds)
+    text = "\n".join(f"  {c['command']:<{width}}  {c['summary']}" for c in cmds)
+    return data, "Commands (ampm <command> --help for details, --json for machine-readable output):\n" + text
+
+
+# --- Parser --------------------------------------------------------------------------
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Fail("usage", message, f"see: {self.prog} --help")
+
+
+def build_parser():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                        help="print one JSON document on stdout; logs go to stderr")
+    common.add_argument("--storage", metavar="NAME", default=argparse.SUPPRESS,
+                        help="use this storage instead of the current one")
+    common.add_argument("--yes", "-y", action="store_true", default=argparse.SUPPRESS,
+                        help="allow deleting or overwriting (otherwise: print the plan and exit 3)")
+
+    p = Parser(prog="ampm", parents=[common], description=__doc__.split("\n")[0],
+               formatter_class=argparse.RawDescriptionHelpFormatter,
+               epilog="Run with no command in a terminal to open the dashboard.\n"
+                      "ampm commands --json describes every command for scripts and AI agents.")
+    p.add_argument("--version", action="version", version=f"ampm {VERSION}")
+    sub = p.add_subparsers(dest="command", metavar="COMMAND", parser_class=Parser)
+
+    def cmd(name, fn, desc, parent=sub):
+        c = parent.add_parser(name, parents=[common], description=desc, help=desc)
+        c.set_defaults(fn=fn)
+        return c
+
+    cmd("status", cmd_status, "Storage, last backup, snapshot count, retention and schedule")
+    c = cmd("snapshots", cmd_snapshots, "List snapshots for the current backup name")
+    c.add_argument("--all", action="store_true", help="every backup name in the storage, not just this one")
+    c = cmd("ls", cmd_ls, "List files in a snapshot (one folder, or --recursive)")
+    c.add_argument("snapshot", help="snapshot ID, or latest")
+    c.add_argument("path", nargs="?", help="folder to list: relative to the home folder (Documents) or absolute; default: the home folder")
+    c.add_argument("--recursive", "-r", action="store_true", help="include everything below the folder")
+    c.add_argument("--limit", type=int, default=500, help="most entries to return (default 500)")
+    c = cmd("find", cmd_find, "Find files by name or pattern across snapshots")
+    c.add_argument("pattern", nargs="+", help="name or glob, like report.pdf or '*.kdbx'")
+    c.add_argument("--snapshot", action="append", metavar="ID", help="only search this snapshot (repeatable)")
+    c.add_argument("--limit", type=int, default=200, help="most matches to return (default 200)")
+    c = cmd("backup", cmd_backup, "Back up now to the default storages (or --to)")
+    c.add_argument("--to", metavar="A,B", help="back up to these storages instead of the defaults")
+    c.add_argument("--dry-run", "-n", action="store_true", help="show what would be backed up, upload nothing")
+    c.add_argument("--keep", type=int, metavar="N", help="afterwards, delete all but the newest N snapshots")
+    c = cmd("restore", cmd_restore,
+            "Restore a snapshot (or some paths from it) into the home folder or --target; needs --yes to overwrite")
+    c.add_argument("snapshot", help="snapshot ID, or latest")
+    c.add_argument("--path", action="append", metavar="PATH",
+                   help="only this file or folder, relative to the home folder (repeatable)")
+    c.add_argument("--target", metavar="DIR", help="restore into this folder instead of the home folder")
+    c.add_argument("--dry-run", "-n", action="store_true", help="show what would be restored, write nothing")
+    c = cmd("verify", cmd_verify,
+            "Restore drill: check the repository, restore random files into a temp folder and verify them")
+    c.add_argument("--snapshot", default="latest", metavar="ID", help="snapshot to test (default latest)")
+    c.add_argument("--files", type=int, default=20, metavar="N", help="how many random files to restore (default 20)")
+    c.add_argument("--read-data", metavar="PCT", help="also re-download and check this share of all data, like 5%%")
+    c = cmd("forget", cmd_forget, "Delete snapshots and free their space; needs --yes")
+    c.add_argument("ids", nargs="+", metavar="ID", help="snapshot IDs")
+    c.add_argument("--dry-run", "-n", action="store_true", help="show what would be deleted")
+    c = cmd("prune", cmd_prune, "Delete snapshots the retention policy no longer keeps; needs --yes")
+    c.add_argument("--dry-run", "-n", action="store_true", help="show what would be deleted")
+
+    st = cmd("storage", None, "Manage where backups go").add_subparsers(dest="action", metavar="ACTION",
+                                                                      parser_class=Parser, required=True)
+    cmd("list", cmd_storage_list, "List storages", st)
+    c = cmd("add", cmd_storage_add, "Add a storage without prompts; checks the connection afterwards", st)
+    c.add_argument("name", help="a short name: lowercase letters, digits, - and _")
+    c.add_argument("--type", required=True, choices=["r2", "s3", "local", "other"], help="kind of storage")
+    c.add_argument("--account", help="r2: Cloudflare account ID")
+    c.add_argument("--bucket", help="r2/s3: bucket name")
+    c.add_argument("--endpoint", help="s3: endpoint URL")
+    c.add_argument("--region", help="s3: region (default auto)")
+    c.add_argument("--path", help="local: folder, like /media/me/usb/ampm")
+    c.add_argument("--repository", help="other: any restic repository, like sftp:me@nas:/srv/ampm")
+    c.add_argument("--backup-name", help="name snapshots are filed under (default main)")
+    c.add_argument("--backup-here", choices=["on", "off"], help="back up to it by default")
+    c.add_argument("--password-stdin", action="store_true", help="read the repository password from stdin (else AMPM_PASSWORD)")
+    c.add_argument("--init", action="store_true", help="create the repository if there isn't one yet")
+    c.add_argument("--no-check", action="store_true", help="don't connect to it after saving")
+    for name, desc in [("use", "Make a storage the current one (for browsing and restoring)"),
+                       ("check", "Connect to a storage: exit 10 if it has no repository, 12 if the password is wrong"),
+                       ("init", "Create the repository in a storage"),
+                       ("remove", "Forget a storage and its secrets (its backups are kept); needs --yes")]:
+        c = cmd(name, cmd_storage_simple, desc, st)
+        c.add_argument("name", help="storage name")
+        c.set_defaults(action=name)
+    c = cmd("here", cmd_storage_simple, "Whether backups go to a storage by default", st)
+    c.add_argument("name", help="storage name")
+    c.add_argument("state", choices=["on", "off"], help="on or off")
+    c.set_defaults(action="here")
+    c = cmd("migrate", cmd_storage_simple, "Move old-style credentials (~/.config/restic/env) into a storage", st)
+    c.add_argument("name", nargs="?", help="name for the new storage")
+    c.set_defaults(action="migrate")
+
+    cf = cmd("config", None, "Read or change settings").add_subparsers(dest="action", metavar="ACTION",
+                                                                     parser_class=Parser, required=True)
+    c = cmd("get", cmd_config_get, "Show settings", cf)
+    c.add_argument("key", nargs="?", choices=list(CONFIG_KEYS), help="one setting")
+    c = cmd("set", cmd_config_set, "Change one setting (current values: ampm config get)", cf)
+    c.add_argument("key", choices=list(CONFIG_KEYS),
+                   help="; ".join(f"{k}: {v}" for k, v in CONFIG_KEYS.items()).replace("%", "%%"))
+    c.add_argument("value", help="new value")
+
+    for kind, what in [("include", "paths to back up"), ("exclude", "patterns to skip")]:
+        g = cmd(kind, None, f"Your {what}").add_subparsers(dest="action", metavar="ACTION",
+                                                          parser_class=Parser, required=True)
+        cmd("list", cmd_list, f"List AMPM's default {what} and yours", g).set_defaults(kind=kind + "s")
+        c = cmd("add", cmd_list, f"Add to your {what}" + (" (or turn a default back on)" if kind == "include" else ""), g)
+        c.add_argument("pattern", help="path relative to the home folder, like Games/saves" if kind == "include"
+                       else "a name (node_modules), folder (~/Videos) or pattern (*.mkv)")
+        c.set_defaults(kind=kind + "s")
+        c = cmd("remove", cmd_list, f"Remove from your {what}" + (" (or turn a default off)" if kind == "include" else ""), g)
+        c.add_argument("pattern", help="as listed by ampm " + kind + " list")
+        c.set_defaults(kind=kind + "s")
+
+    sc = cmd("schedule", None, "Scheduled backups and clean-ups (systemd timers)").add_subparsers(
+        dest="action", metavar="ACTION", parser_class=Parser, required=True)
+    for name, desc in [("status", "Whether scheduled backups are on"), ("on", "Turn scheduled backups on"),
+                       ("off", "Turn scheduled backups off (snapshots are untouched)")]:
+        cmd(name, cmd_schedule, desc, sc).set_defaults(action=name)
+
+    cmd("commands", cmd_commands, "Describe every command (use --json for a machine-readable version)")
+    return p
+
+
+def main(argv):
+    want_json = "--json" in argv or os.environ.get("AMPM_JSON") == "1"
+    parser = build_parser()
+    try:
+        a = parser.parse_args(argv)
+        want_json = getattr(a, "json", False) or os.environ.get("AMPM_JSON") == "1"
+        a.yes = getattr(a, "yes", False)
+        a.parser = parser
+        use_storage(getattr(a, "storage", None))
+        if not getattr(a, "fn", None):
+            if getattr(a, "command", None):
+                raise Fail("usage", f"'{a.command}' needs an action", f"see: ampm {a.command} --help")
+            parser.print_help(sys.stderr)
+            return EXIT["usage"]
+        if a.fn is not cmd_commands and not shutil.which("restic") and a.fn not in (cmd_config_get, cmd_config_set, cmd_list):
+            raise Fail("not_configured", "restic isn't installed", "run bin/setup.sh, or install restic 0.17+")
+        data, message = a.fn(a)
+        if want_json:
+            print(json.dumps(dict({"ok": True}, **data), indent=2, default=str, ensure_ascii=False))
+        elif message:
+            print(message)
+        return 0
+    except Fail as f:
+        err = {"code": f.code, "message": f.message}
+        if f.hint:
+            err["hint"] = f.hint
+        if want_json:
+            print(json.dumps(dict({"ok": False, "error": err}, **f.data), indent=2, default=str, ensure_ascii=False))
+        else:
+            if f.code == "confirmation_required":
+                for k, v in f.data.items():
+                    log(f"{k}: {json.dumps(v, indent=2, default=str)}")
+            log(f"error: {f.message}" + (f"\n  {f.hint}" if f.hint else ""))
+        return EXIT.get(f.code, 1)
+    except KeyboardInterrupt:
+        if want_json:
+            print(json.dumps({"ok": False, "error": {"code": "cancelled", "message": "cancelled"}}))
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

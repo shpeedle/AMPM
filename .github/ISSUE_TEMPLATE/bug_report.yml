@@ -1,0 +1,48 @@
+name: Bug report
+description: Something doesn't work as it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please don't paste passwords, access keys or repository URLs with credentials in them.
+        Security problems go to the Security tab > Report a vulnerability, not here.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ampm backup --json
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output or error message
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: AMPM version
+      placeholder: ampm --version
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Distribution and restic version
+      placeholder: Ubuntu 24.04, restic 0.18.1
+    validations:
+      required: true
+  - type: dropdown
+    id: storage
+    attributes:
+      label: Storage type
+      options: [Cloudflare R2, Other S3-compatible, Folder (USB/NAS), Other restic repository, Not relevant]

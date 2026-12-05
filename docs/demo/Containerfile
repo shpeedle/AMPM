@@ -1,0 +1,11 @@
+# vhs plus what AMPM needs, for recording docs/demo.gif (scripts/demo.sh builds and runs it).
+FROM ghcr.io/charmbracelet/vhs:latest
+ARG RESTIC_VERSION=0.18.1
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends bzip2 ca-certificates curl python3 util-linux \
+ && rm -rf /var/lib/apt/lists/*
+RUN base="https://github.com/restic/restic/releases/download/v${RESTIC_VERSION}" \
+ && file="restic_${RESTIC_VERSION}_linux_amd64.bz2" \
+ && cd /tmp && curl -fsSLO "$base/$file" -O "$base/SHA256SUMS" \
+ && grep " $file\$" SHA256SUMS | sha256sum -c - \
+ && bunzip2 "$file" && install -m 755 "${file%.bz2}" /usr/local/bin/restic && rm -f /tmp/*

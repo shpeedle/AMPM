@@ -1,0 +1,15 @@
+# A small, throwaway machine for testing AMPM: test/container.sh builds and runs it.
+FROM ubuntu:24.04
+ARG RESTIC_VERSION=0.18.1
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends bash bzip2 ca-certificates curl python3 shellcheck tmux util-linux \
+ && rm -rf /var/lib/apt/lists/*
+RUN base="https://github.com/restic/restic/releases/download/v${RESTIC_VERSION}" \
+ && file="restic_${RESTIC_VERSION}_linux_amd64.bz2" \
+ && cd /tmp && curl -fsSLO "$base/$file" -O "$base/SHA256SUMS" \
+ && grep " $file\$" SHA256SUMS | sha256sum -c - \
+ && bunzip2 "$file" && install -m 755 "${file%.bz2}" /usr/local/bin/restic && rm -f /tmp/*
+RUN useradd -m tester
+USER tester
+ENV USER=tester
+WORKDIR /ampm

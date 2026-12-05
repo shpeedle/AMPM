@@ -1,0 +1,43 @@
+# What gets backed up. One path per line, relative to $HOME.
+# Globs are allowed. Paths that don't exist on this machine are skipped.
+
+# Personal data
+repos
+Documents
+Desktop
+Downloads
+Pictures
+Music
+Videos
+Templates
+*.sh
+*.yml
+README.md
+
+# Keys and secrets (encrypted in the repo like everything else)
+.ssh
+.gnupg
+.local/share/keyrings
+
+# Shell and tool config
+.bashrc
+.bash_logout
+.profile
+.zshrc
+.oh-my-zsh/custom
+.gitconfig
+.gitconfig-*
+.tmux.conf
+.npmrc
+.ansible.cfg
+.bash_history
+.zsh_history
+.python_history
+.node_repl_history
+
+# App config (big or regenerable parts are trimmed in excludes.txt)
+.config
+.local/share/fonts
+.claude
+.claude.json
+.codex

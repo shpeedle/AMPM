@@ -1,0 +1,1754 @@
+#!/usr/bin/env bash
+# AMPM in your terminal: back up, restore, clean up and change settings from one screen.
+#
+#   bin/ampm            open it (arrow keys or j/k, enter, esc, q to quit)
+#   bin/ampm COMMAND    the command line, for scripts and AI agents (ampm commands lists them)
+#
+# Every action runs one of the other scripts in bin/, so nothing here does anything
+# you couldn't do by hand.
+set -uo pipefail
+# With a command (ampm status, ampm backup --json, ...) it's the command line instead,
+# made for scripts and AI agents: see bin/ampm-cli, or run: ampm commands
+if (($#)); then exec python3 "$(dirname "$(readlink -f "$0")")/ampm-cli" "$@"; fi
+source "$(dirname "$(readlink -f "$0")")/lib.sh"
+if [[ ! -t 0 || ! -t 1 ]]; then
+  echo "bin/ampm with no command opens the dashboard, which needs a terminal." >&2
+  echo "For scripts and agents, use a command: ampm commands --json lists them." >&2
+  exit 2
+fi
+command -v setsid >/dev/null || die "bin/ampm needs setsid (util-linux)"
+# Widths are counted in characters, which needs a UTF-8 locale (arrows and lines are multibyte).
+[[ "$(locale charmap 2>/dev/null)" == UTF-8 ]] || export LC_ALL=C.UTF-8
+
+shopt -s extglob
+BIN="$BACKUP_DIR/bin"
+MENU_W=30          # left column
+MIN_COLS=78
+MIN_ROWS=24
+
+# --- Palette: black, with red and orange highlights ------------------------
+E=$'\e'
+BG="${E}[0;48;5;16m"           # pure black (also resets bold)
+FG="${E}[38;5;252m"
+DIM="${E}[38;5;243m"
+FAINT="${E}[38;5;237m"
+RED="${E}[38;5;196m"
+ORANGE="${E}[38;5;208m"
+AMBER="${E}[38;5;214m"
+SKY="${E}[38;5;39m"             # blue, for the PM in the logo
+BOLD="${E}[1m"
+SEL_BG="${E}[48;5;234m"         # selected menu row
+
+SPACES="$(printf '%*s' 512 '')"
+F=""   # fit() result
+R=""   # repeat() result
+
+# fit <text> <width>: the text cut or padded to exactly <width> columns, in $F.
+fit() {
+  local s="$1" w="$2"
+  ((w > 0)) || { F=""; return; }
+  ((${#s} > w)) && s="${s:0:w-1}…"
+  F="$s${SPACES:0:w-${#s}}"
+}
+repeat() { R=""; local i; for ((i = 0; i < $2; i++)); do R+="$1"; done; }
+
+# --- Terminal ------------------------------------------------------------------
+tmp="$(mktemp -d)"
+job_pid=""
+full=1
+# Everything happens on the alternate screen, so quitting leaves your terminal as it was.
+# Autowrap is off so writing the last column never scrolls the screen.
+# Line editing is off too: otherwise keys typed while the screen redraws (like a held-down
+# backspace) are handled by the terminal itself and never reach AMPM.
+stty_saved="$(stty -g 2>/dev/null)"
+raw_keys() { stty -echo -icanon min 1 time 0 2>/dev/null; }
+enter_ui() { printf '%s' "${E}[?1049h${E}[?25l${E}[?7l$BG${E}[2J"; raw_keys; full=1; }
+# Hand the whole terminal to another program (an editor, first-time setup), then take it back.
+suspend_ui() { printf '%s' "${E}[0m${E}[2J${E}[H${E}[?25h${E}[?7h"; stty "$stty_saved" 2>/dev/null; }
+resume_ui() { printf '%s' "${E}[?25l${E}[?7l$BG${E}[2J"; raw_keys; full=1; }
+cleanup() {
+  [[ -n "$job_pid" ]] && { kill -INT -- "-$job_pid" 2>/dev/null || kill -INT "$job_pid" 2>/dev/null; }
+  printf '%s' "${E}[0m${E}[?7h${E}[?25h${E}[2J${E}[?1049l"; stty "$stty_saved" 2>/dev/null
+  jobs -p | xargs -r kill 2>/dev/null
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+trap 'full=1' WINCH
+
+# --- Status (fetched in the background so the screen never waits) ----------
+configured=no
+repo_text="" timers_on=no timers_text="off"
+gen=0   # bumps whenever settings or status change, to refresh cached panel text
+
+short_path() { local p="$1"; [[ "$p" == "$HOME"* ]] && p="~${p#"$HOME"}"; printf '%s' "$p"; }
+
+repo_label() {
+  local r="${RESTIC_REPOSITORY:-}"
+  r="$(sed -E 's#(//[^:/@]+):[^@]*@#\1:***@#' <<<"$r")"   # hide passwords in URLs
+  if [[ "$r" =~ ^s3:https://[^.]+\.r2\.cloudflarestorage\.com/(.+)$ ]]; then
+    r="Cloudflare R2 · ${BASH_REMATCH[1]}"
+  fi
+  printf '%s' "$r"
+}
+
+repo_label_legacy() {
+  # shellcheck source=/dev/null
+  (set -a; source "$RESTIC_CONF/env" 2>/dev/null; repo_label)
+}
+
+# Keeps showing the previous values while it refreshes, so the cards don't flicker.
+fetch_status() {
+  { (
+    out="$(restic snapshots --json --no-lock 2>/dev/null)" || { echo error; exit; }
+    python3 -c '
+import json, sys, re
+from datetime import datetime, timezone
+s = json.load(sys.stdin)
+if not s:
+    print("empty"); sys.exit()
+s.sort(key=lambda x: x["time"])
+last = s[-1]
+t = datetime.fromisoformat(re.sub(r"(\.\d{6})\d*", r"\1", last["time"]).replace("Z", "+00:00"))
+secs = (datetime.now(timezone.utc) - t).total_seconds()
+if secs < 90: ago = "just now"
+elif secs < 3600: ago = f"{int(secs // 60)}m ago"
+elif secs < 86400: ago = f"{int(secs // 3600)}h ago"
+else: ago = f"{int(secs // 86400)}d ago"
+size = last.get("summary", {}).get("total_bytes_processed")
+if size is None: size = "–"
+else:
+    for unit in ["B", "KB", "MB", "GB", "TB"]:
+        if size < 1024 or unit == "TB": break
+        size /= 1024
+    size = f"{size:.1f} {unit}"
+print("ok", len(s), t.astimezone().strftime("%b %-d, %H:%M"), ago, size, sep="\t")
+' <<<"$out"
+  ) > "$tmp/status.part" 2>/dev/null || echo error > "$tmp/status.part"
+  mv "$tmp/status.part" "$tmp/status"; } &
+}
+
+check_timers() {
+  timers_on=no; timers_text="off"
+  if systemctl --user is-enabled restic-backup.timer >/dev/null 2>&1; then
+    local next
+    next="$(systemctl --user list-timers restic-backup.timer --no-legend 2>/dev/null \
+            | awk 'NR==1 && $1 != "-" {print $1, substr($3, 1, 5)}')"
+    timers_on=yes
+    timers_text="$BACKUP_SCHEDULE${next:+ · next $next}"
+  fi
+}
+
+env_error=""
+load() {
+  configured=no; is_configured && configured=yes
+  env_error=""
+  load_settings
+  if [[ $configured == yes ]]; then
+    if (load_env) >/dev/null 2>"$tmp/env_err"; then
+      load_env
+      repo_text="${AMPM_STORAGE_NAME:+$AMPM_STORAGE_NAME · }$(repo_label)"
+      fetch_status
+    else
+      env_error="$(sed 's/^error: //' "$tmp/env_err" | tail -n 1)"
+      repo_text="$(current_storage)" RESTIC_HOST=""
+      read_storage "$repo_text" && RESTIC_HOST="$ST_BACKUP_NAME"
+      printf 'attention\t%s\n' "$env_error" > "$tmp/status"
+    fi
+    check_timers
+  fi
+  ((gen++))
+}
+
+# --- Menu ----------------------------------------------------------------------
+# An entry with no action is a section heading; an empty label is a spacer.
+items=() acts=()
+sel=0
+build_menu() {
+  items=() acts=()
+  add() { items+=("$1"); acts+=("${2:-}"); }
+  if [[ $configured == no ]]; then
+    add "GET STARTED"; add "Set up AMPM" do_setup; add ""; add "Quit" do_quit
+  else
+    add "BACKUP"; add "Back up now" do_backup; add "Preview a backup" do_preview; add ""
+    add "SNAPSHOTS"; add "Browse snapshots" do_snapshots; add "Restore a snapshot" do_restore
+    add "Check my backups" do_verify
+    add "Clean up old snapshots" do_prune; add "Delete a snapshot" do_forget; add ""
+    add "SETTINGS"; add "Storage" do_storage; add "Settings" do_settings
+    if [[ $timers_on == yes ]]; then add "Turn off scheduled backups" do_timers
+    else add "Turn on scheduled backups" do_timers; fi
+    add ""; add "Quit" do_quit
+  fi
+  ((sel < ${#items[@]})) || sel=0
+  [[ -n "${acts[sel]}" ]] || move 1
+}
+move() { # move <1|-1>: the next selectable entry, wrapping around
+  local n=${#items[@]} i=$sel k
+  for ((k = 0; k < n; k++)); do
+    i=$(( (i + $1 + n) % n ))
+    [[ -n "${acts[i]}" ]] && { sel=$i; return; }
+  done
+}
+
+# --- Right panel: what the selected item does ---------------------------------
+# Lines are "T|title", "P|paragraph" (wrapped), "D|dim paragraph", "K|label|value", or "|".
+describe() {
+  # One "K|label|file" line per list in use.
+  lists() { local lab="$1" f; while read -r f; do echo "K|$lab|$(short_path "$f")"; lab=""; done < <(list_files "$2"); }
+  case "${acts[sel]}" in
+    do_setup) cat <<EOF
+T|Set up AMPM
+P|Connects this machine to your backup storage: Cloudflare R2, any S3-compatible service, or a disk or server restic can reach. It installs restic if needed and asks for a password that encrypts everything.
+|
+P|Already have backups? Use the same storage details and password to get them back.
+|
+D|This opens full screen because it asks a few questions.
+EOF
+    ;;
+    do_backup)
+      local targets
+      targets="$(backup_targets | sed "s/^$LEGACY\$/old-style/" | paste -sd ',' | sed 's/,/, /g')"
+      cat <<EOF
+T|Back up now
+P|Uploads everything in your include lists that changed since the last backup. Unchanged files are skipped, so after the first run this is usually quick.
+|
+K|Backs up to|${targets:-${AMPM_STORAGE_NAME:-your storage}}
+K|Backup name|${RESTIC_HOST:-main}
+$(lists Includes includes.txt)
+$(lists Excludes excludes.txt)
+EOF
+    ;;
+    do_preview) cat <<EOF
+T|Preview a backup
+P|Scans your files and reports how much a backup would upload right now. Nothing is uploaded or changed.
+|
+D|Tip: add extra paths or skips under Edit settings, then preview again.
+EOF
+    ;;
+    do_snapshots) cat <<EOF
+T|Browse snapshots
+P|Lists the snapshots in your storage for this backup name, with their dates and sizes.
+|
+D|Snapshots share data: each one only stores what changed since the one before.
+EOF
+    ;;
+    do_verify) cat <<EOF
+T|Check my backups
+P|A restore drill: checks that your storage is consistent, then restores 20 random files from your latest snapshot into a temporary folder and verifies every byte.
+|
+D|Your home folder isn't touched. Files you haven't changed since the backup are also compared with the ones on disk.
+EOF
+    ;;
+    do_restore) cat <<EOF
+T|Restore a snapshot
+P|Copies a snapshot back into your home folder. You pick which snapshot, then confirm before anything is written.
+|
+K|Restores into|$HOME
+|
+D|Files that already exist are overwritten with the backed-up copy. Files that aren't in the snapshot are left alone.
+EOF
+    ;;
+    do_prune) cat <<EOF
+T|Clean up old snapshots
+P|Deletes snapshots older than you keep them for, to free space. It shows what it would delete and asks first.
+|
+K|Keeps|$(keep_name | sed 's/custom/your own rules/')
+|
+D|Change how long under Settings.
+EOF
+    ;;
+    do_forget) cat <<EOF
+T|Delete a snapshot
+P|Shows every snapshot in your storage (all backup names), then deletes the ones you pick and frees the space only they use.
+|
+D|Keeping at least 2 or 3 snapshots gives you a way back if you delete a file by mistake.
+EOF
+    ;;
+    do_storage)
+      local n count=0 names="" cur_name
+      while read -r n; do ((count++)); names+="$n  "; done < <(storage_names)
+      has_legacy && names="old-style  $names"
+      cur_name="$(current_storage)"; cur_name="${cur_name:-old-style credentials}"
+      cat <<EOF
+T|Storage
+P|Where your backups go. Add Cloudflare R2, any S3-compatible service, a folder or any restic repository, switch between them, and change the backup name. Backups can go to several at once.
+|
+$( [[ -n "$env_error" ]] && echo "E|Needs attention: $env_error" && echo "|" )
+K|Current|${cur_name}
+K|Storages|${names:-none yet}
+K|Backup name|${RESTIC_HOST:-main}
+|
+D|Passwords and keys are kept in your system keyring, not in files AMPM backs up.
+EOF
+    ;;
+    do_settings)
+      cat <<EOF
+T|Settings
+P|Choose what gets backed up, how long snapshots are kept, and when scheduled backups run. Changes are saved as you make them.
+|
+K|Keep snapshots|$(keep_name | sed 's/custom/your own rules/')
+K|Schedule|backup $BACKUP_SCHEDULE · clean-up $PRUNE_SCHEDULE
+|
+D|Saved in $(short_path "$AMPM_CONF"), which is backed up, so your settings follow you to new machines.
+EOF
+    ;;
+    do_timers)
+      local what
+      if [[ $timers_on == yes ]]; then
+        what="Backups run on a schedule in the background with systemd timers. Turning them off doesn't touch your snapshots."
+      else
+        what="Runs backups and clean-ups in the background with systemd timers, even when AMPM is closed. Runs missed while the machine was off happen when it's back on."
+      fi
+      cat <<EOF
+T|Scheduled backups
+P|$what
+|
+K|Status|$( [[ $timers_on == yes ]] && echo on || echo off )
+K|Backup|$BACKUP_SCHEDULE
+K|Clean-up|$PRUNE_SCHEDULE
+|
+D|Change the times under Edit settings (BACKUP_SCHEDULE, PRUNE_SCHEDULE).
+EOF
+    ;;
+    do_quit) cat <<EOF
+T|Quit
+P|Leave AMPM. Scheduled backups, if they're on, keep running without it.
+EOF
+    ;;
+  esac
+}
+
+# --- Jobs: run a script in the background and show its output in the panel ----
+mode=menu           # menu | run | input | confirm
+job_title="" job_rc="" job_cancelled=no on_done="" on_fail="" job_return=""
+prompt="" input="" on_submit="" on_yes=""
+restore_id="" forget_ids=""
+scroll=0
+
+# start_job <title> <command...>
+start_job() {
+  job_title="$1"; shift
+  : > "$tmp/log"; rm -f "$tmp/progress"
+  job_rc="" job_cancelled=no scroll=0 mode=run
+  # Own session/process group, so "cancel" can interrupt the whole pipeline.
+  setsid -w "$@" </dev/null >>"$tmp/log" 2>&1 &
+  job_pid=$!
+}
+
+poll_job() {
+  [[ -n "$job_pid" ]] || return 0
+  kill -0 "$job_pid" 2>/dev/null && return 0
+  wait "$job_pid"; job_rc=$?
+  job_pid=""
+  rm -f "$tmp/progress"
+  load
+  build_menu
+  local next="$on_done" fail="$on_fail"; on_done="" on_fail=""
+  [[ $job_cancelled == yes ]] && return 0
+  if ((job_rc == 0)); then [[ -n "$next" ]] && "$next"
+  else [[ -n "$fail" ]] && "$fail" "$job_rc"; fi
+  return 0
+}
+
+cancel_job() {
+  [[ -n "$job_pid" ]] || return
+  job_cancelled=yes
+  kill -INT -- "-$job_pid" 2>/dev/null || kill -INT "$job_pid" 2>/dev/null
+}
+
+note() { printf '%s\n' "$@" >> "$tmp/log"; }
+ask() { prompt="$1"; input=""; on_submit="$2"; mode=input; }
+confirm() { prompt="$1"; on_yes="$2"; mode=confirm; }
+decline_msg=""
+declined() { note "" "${decline_msg:-Cancelled. Nothing was changed.}"; decline_msg=""; mode=run; }
+
+# Turns restic's JSON backup output into readable lines, and its progress into a
+# file the panel draws as a bar.
+read -r -d '' BACKUP_FILTER <<'PY'
+import json, os, sys
+prog, dry = sys.argv[1], sys.argv[2] == "dry"
+def size(n):
+    for u in ["B", "KB", "MB", "GB", "TB"]:
+        if abs(n) < 1024 or u == "TB":
+            return f"{int(n)} B" if u == "B" else f"{n:.1f} {u}"
+        n /= 1024
+def dur(s):
+    s = int(s); h, r = divmod(s, 3600); m, s = divmod(r, 60)
+    return f"{h}h {m:02d}m" if h else f"{m}m {s:02d}s" if m else f"{s}s"
+for line in sys.stdin:
+    line = line.rstrip("\n")
+    try:
+        m = json.loads(line)
+        assert isinstance(m, dict)
+    except Exception:
+        if line.strip(): print(line, flush=True)
+        continue
+    t = m.get("message_type")
+    if t == "status":
+        parts = [f"{m.get('files_done', 0):,} of {m.get('total_files', 0):,} files",
+                 f"{size(m.get('bytes_done', 0))} of {size(m.get('total_bytes', 0))}"]
+        if m.get("seconds_remaining"):
+            parts.append(f"about {dur(m['seconds_remaining'])} left")
+        cur = (m.get("current_files") or [""])[0]
+        with open(prog + ".part", "w") as f:
+            f.write(f"{m.get('percent_done', 0)}\t{'  ·  '.join(parts)}\t{cur}\n")
+        os.replace(prog + ".part", prog)
+    elif t == "exit_error":
+        for i, part in enumerate(str(m.get("message", "")).splitlines()):
+            print(("! " if i == 0 else "  ") + part, flush=True)
+    elif t == "error":
+        e = m.get("error") or {}
+        msg = e.get("message", "") if isinstance(e, dict) else str(e)
+        print(f"! {m.get('item', '')}: {msg}", flush=True)
+    elif t == "summary":
+        new, chg, unm = m.get("files_new", 0), m.get("files_changed", 0), m.get("files_unmodified", 0)
+        if dry:
+            print(f"✓ A backup now would upload about {size(m.get('data_added', 0))} before compression")
+        elif m.get("snapshot_id"):
+            print(f"✓ Saved snapshot {m['snapshot_id'][:8]}")
+        else:
+            print("✓ Nothing changed since the last backup, so no new snapshot was needed")
+        print(f"  {new:,} new  ·  {chg:,} changed  ·  {unm:,} unchanged files")
+        if not dry:
+            up = m.get("data_added_packed", m.get("data_added", 0))
+            print(f"  Uploaded {size(up)} in {dur(m.get('total_duration', 0))}")
+        sys.stdout.flush()
+PY
+
+# --- Actions -----------------------------------------------------------------
+run_backup() { # run_backup <title> <dry|real> [backup.sh args...]
+  local title="$1" kind="$2"; shift 2
+  # shellcheck disable=SC2016  # expanded by the inner bash
+  start_job "$title" env RESTIC_PROGRESS_FPS=4 bash -c '
+    set -o pipefail
+    script="$1" filter="$2" progress="$3" kind="$4"; shift 4
+    "$script" --json "$@" 2>&1 | python3 -u -c "$filter" "$progress" "$kind"' \
+    _ "$BIN/backup.sh" "$BACKUP_FILTER" "$tmp/progress" "$kind" "$@"
+}
+
+do_backup()    { pick_open real; }
+do_preview()   { pick_open dry; }
+
+# --- Picking storages for one backup ---------------------------------------
+PK_NAME=() PK_ON=()
+pksel=0 pick_kind=real
+pick_open() {
+  pick_kind="$1"
+  PK_NAME=() PK_ON=()
+  local n defaults
+  defaults=" $(backup_targets | tr '\n' ' ') "
+  has_legacy && PK_NAME+=("$LEGACY")
+  while read -r n; do PK_NAME+=("$n"); done < <(storage_names)
+  if ((${#PK_NAME[@]} <= 1)); then pick_go; return; fi    # only one place to go
+  for n in "${PK_NAME[@]}"; do
+    if [[ "$defaults" == *" $n "* ]]; then PK_ON+=(yes); else PK_ON+=(no); fi
+  done
+  pksel=0 flash="" mode=pick
+}
+pick_list() { local i out=(); for i in "${!PK_NAME[@]}"; do [[ ${PK_ON[i]} == yes ]] && out+=("${PK_NAME[i]}"); done
+  local IFS=,; echo "${out[*]}"; }
+pick_go() {
+  local to=() list; list="$(pick_list)"
+  [[ $mode == pick && -z "$list" ]] && { say "Tick at least one storage" "$RED"; return; }
+  [[ $mode == pick ]] && to=(--to "$list")
+  mode=menu
+  if [[ $pick_kind == dry ]]; then run_backup "Preview a backup" dry --dry-run "${to[@]}"
+  else run_backup "Back up now" real "${to[@]}"; fi
+  on_fail=backup_failed
+}
+
+# A storage without a repository yet (a new, empty bucket): offer to create it here.
+missing_repo=""
+backup_failed() {
+  missing_repo="$(sed -n "s/.*there's no repository in '\([a-z0-9_-]*\)'.*/\1/p" "$tmp/log" | head -n 1)"
+  [[ -n "$missing_repo" && -f "$STORAGE_DIR/$missing_repo.conf" ]] || return 0
+  decline_msg="No repository was created. Backups to '$missing_repo' will fail until there is one."
+  confirm "Create an empty repository in '$missing_repo' now, with the password saved for it?" create_missing_repo
+}
+create_missing_repo() {
+  decline_msg=""
+  start_job "Creating a repository in $missing_repo" "$BIN/storage.sh" init "$missing_repo"
+  on_done=created_missing_repo
+}
+created_missing_repo() {
+  if [[ $pick_kind == dry ]]; then note "" "Ready. Run Preview a backup again."
+  else note "" "Ready. Run Back up now again."; fi
+}
+panel_pick() {
+  if [[ $pick_kind == dry ]]; then panel_title "Preview a backup to…"; else panel_title "Back up to…"; fi
+  local i n label icon icol a b
+  for i in "${!PK_NAME[@]}"; do
+    n="${PK_NAME[i]}"
+    if [[ $n == "$LEGACY" ]]; then label="$(repo_label_legacy)  (old-style)"; n="old-style"
+    else read_storage "$n"; label="$(storage_label)"; fi
+    icon="●" icol="$ORANGE"; [[ ${PK_ON[i]} == no ]] && icon="○" icol="$FAINT"
+    fit "$n" 14; a="$F"; fit "$label" $((pw - 6 - 2 - 14)); b="$F"
+    if ((i == pksel)); then PANEL+=("  $RED▌$SEL_BG $icol$icon $BOLD$ORANGE$a$BG$SEL_BG$FG$b$BG  ")
+    else PANEL+=("    $icol$icon $FG$a$DIM$b  "); fi
+  done
+  pl "" ""
+  local go="Start the backup"; [[ $pick_kind == dry ]] && go="Start the preview"
+  fit "$go" $((pw - 6))
+  if ((pksel == ${#PK_NAME[@]})); then PANEL+=("  $RED▌$SEL_BG $BOLD$ORANGE$F$BG  ")
+  else PANEL+=("    $ORANGE$F  "); fi
+  panel_help "Space ticks or unticks a storage for this backup only. Ticked at first: the ones set to \"back up here\" in Storage, which scheduled backups use."
+}
+do_snapshots() { start_job "Snapshots" "$BIN/rs" snapshots --compact; }
+do_verify()    { start_job "Checking your backups" python3 "$BIN/ampm-cli" verify; }
+
+do_restore() {
+  start_job "Restore a snapshot" "$BIN/rs" snapshots --compact
+  on_done=restore_ask
+}
+restore_ask() { ask "Snapshot to restore (ID, or enter for latest)" restore_confirm; }
+restore_confirm() {
+  restore_id="${1:-latest}"
+  confirm "Restore $restore_id into $(short_path "$HOME"), overwriting existing files?" restore_go
+}
+restore_go() { start_job "Restoring $restore_id" env AMPM_YES=1 "$BIN/restore.sh" "$restore_id"; }
+
+do_prune() {
+  start_job "Clean up old snapshots" "$BIN/prune.sh" --dry-run
+  on_done=prune_ask
+}
+prune_ask() {
+  if grep -q '^remove ' "$tmp/log"; then
+    confirm "Delete the snapshots listed under 'remove' and free their space?" prune_go
+  else
+    note "" "✓ Nothing to clean up: your retention policy keeps every snapshot."
+  fi
+}
+prune_go() { start_job "Cleaning up old snapshots" "$BIN/prune.sh"; }
+
+do_forget() {
+  start_job "Delete a snapshot" env AMPM_YES=1 "$BIN/forget.sh"
+  on_done=forget_ask
+}
+forget_ask() { ask "Snapshot IDs to delete, separated by spaces" forget_confirm; }
+forget_confirm() {
+  forget_ids="$1"
+  [[ -n "${forget_ids// /}" ]] || { declined; return; }
+  confirm "Permanently delete $forget_ids?" forget_go
+}
+forget_go() {
+  local ids; read -ra ids <<<"$forget_ids"
+  start_job "Deleting $forget_ids" env AMPM_YES=1 "$BIN/forget.sh" "${ids[@]}"
+}
+
+do_timers() {
+  if [[ $timers_on == yes ]]; then
+    start_job "Turning off scheduled backups" "$BIN/setup.sh" --remove-timers
+  else
+    start_job "Turning on scheduled backups" "$BIN/setup.sh" --timers
+  fi
+}
+
+do_setup() {
+  suspend_ui
+  "$BIN/setup.sh"
+  printf '\n  Press any key to go back to AMPM'
+  read -rsn1
+  resume_ui
+  load; build_menu
+}
+
+do_quit() { exit 0; }
+
+# --- Settings screen ---------------------------------------------------------
+# Changes are saved as you make them, into ~/.config/ampm/ (the same files you
+# could edit by hand). Rows are key|label|type|choices; type is head, gap, num,
+# choice, bool, keep (the "Keep snapshots for" presets), list or action.
+S_ROWS=(
+  "|WHAT TO BACK UP|head|"
+  "includes|What to back up|list|"
+  "excludes|What to skip|list|"
+  "USE_DEFAULT_LISTS|Use AMPM's default lists|bool|"
+  "||gap|"
+  "|CLEAN-UP|head|"
+  "keep|Keep snapshots for|keep|1 week,1 month,6 months,1 year"
+  "||gap|"
+  "|SCHEDULE|head|"
+  "BACKUP_SCHEDULE|Backup|choice|hourly,daily,*-*-* 12:00,Mon..Fri 18:00,weekly"
+  "PRUNE_SCHEDULE|Clean-up|choice|daily,Sun 12:00,weekly,monthly"
+  "||gap|"
+  "|OTHER|head|"
+  "NOTIFY|Desktop notifications|bool|"
+  "editor|Edit the files directly|action|"
+)
+S_KEY=() S_LABEL=() S_TYPE=() S_OPTS=()
+for row in "${S_ROWS[@]}"; do
+  IFS='|' read -r k l t o <<<"$row"
+  S_KEY+=("$k"); S_LABEL+=("$l"); S_TYPE+=("$t"); S_OPTS+=("$o")
+done
+ssel=0 s_off=0 sedit=0 sched_changed=no
+flash="" flash_color="" flash_until=0
+inc_summary="" exc_summary=""
+
+keep_days() { # keep_days N: keep one snapshot a day for N days
+  local d="${1// /}"; d="${d%days}"; d="${d%day}"
+  if ! [[ "$d" =~ ^[0-9]{1,5}$ ]] || ((10#$d == 0)); then
+    say "Enter a number of days, like 30" "$RED"; return 1
+  fi
+  d=$((10#$d))
+  keep_set "$d days"
+}
+keep_set() {
+  local -a vals; read -ra vals <<<"$(keep_values "$1")"
+  local k i=0
+  for k in KEEP_LAST KEEP_DAILY KEEP_WEEKLY KEEP_MONTHLY KEEP_YEARLY; do
+    set_setting "$k" "${vals[i++]}" || { say "Couldn't save $AMPM_CONF/config" "$RED"; return 1; }
+  done
+  load_settings; ((gen++)); say "✓ Saved"
+}
+
+say() { flash="$1"; flash_color="${2:-$AMBER}"; flash_until=$((SECONDS + 4)); }
+
+s_help() {
+  local timers_note
+  if [[ $timers_on == yes ]]; then timers_note=" A new schedule takes effect when you leave Settings."
+  else timers_note=" Scheduled backups are off right now; turn them on from the menu."; fi
+  case "$1" in
+    includes) echo "The folders and files in your home folder that get backed up. Turn AMPM's defaults on or off, and add your own." ;;
+    excludes) echo "Things left out of backups, like node_modules or *.iso. Add your own patterns." ;;
+    USE_DEFAULT_LISTS) echo "Off: ignore AMPM's default lists and back up only the paths you added yourself." ;;
+    keep)
+      if [[ $(keep_name) == custom ]]; then
+        echo "How far back you can restore. Your config file has its own rules: it keeps $(keep_plain). ←→ picks a simple choice instead, or enter to type a number of days."
+      elif ((sedit)); then
+        echo "Type how many days of snapshots to keep. Clean-up keeps one a day for that many days and deletes anything older."
+      else
+        echo "How far back you can restore. Clean-up deletes snapshots older than this, and keeps $(keep_plain). Enter lets you type any number of days."
+      fi ;;
+    BACKUP_SCHEDULE) echo "When scheduled backups run. ←→ picks a common choice; enter lets you type any systemd time, like Mon..Fri 18:00.$timers_note" ;;
+    PRUNE_SCHEDULE) echo "When scheduled clean-ups run. ←→ picks a common choice; enter lets you type any systemd time, like Sun 12:00.$timers_note" ;;
+    NOTIFY) echo "Show a desktop notification when a scheduled backup or clean-up fails." ;;
+    editor) echo "Opens config, includes.txt and excludes.txt in ${VISUAL:-${EDITOR:-nano}}, for anything not shown here. (In nano, Alt+< and Alt+> switch files.)" ;;
+  esac
+}
+
+s_value() {
+  case "${S_TYPE[$1]}" in
+    list)   [[ ${S_KEY[$1]} == includes ]] && printf '%s' "$inc_summary" || printf '%s' "$exc_summary" ;;
+    action) printf '' ;;
+    keep)   keep_name ;;
+    bool)   [[ "${!S_KEY[$1]}" == no ]] && printf 'off' || printf 'on' ;;
+    *)      printf '%s' "${!S_KEY[$1]}" ;;
+  esac
+}
+
+# Entries of a list file, without comments and blank lines.
+list_entries() {
+  [[ -f "$1" ]] || return 0
+  local l
+  while IFS= read -r l || [[ -n "$l" ]]; do
+    l="${l%$'\r'}"
+    [[ -z "${l// /}" || "$l" == \#* ]] && continue
+    printf '%s\n' "$l"
+  done < "$1"
+}
+file_has() { [[ -f "$1" ]] && grep -qxF -- "$2" "$1"; }
+file_add() { printf '%s\n' "$2" >> "$1"; }
+file_remove() {
+  [[ -f "$1" ]] || return 0
+  awk -v t="$2" '!done && $0 == t { done = 1; next } 1' "$1" > "$1.tmp" && mv "$1.tmp" "$1"
+}
+# A default include is turned off by a matching "$HOME/<path>" line in your excludes.
+# shellcheck disable=SC2016  # a literal $HOME, expanded later by restic
+off_marker() { printf '$HOME/%s' "$1"; }
+
+list_summaries() {
+  local n=0 off=0 mine=0 l ue="$AMPM_CONF/excludes.txt"
+  if [[ $USE_DEFAULT_LISTS != no ]]; then
+    while IFS= read -r l; do
+      ((n++)); file_has "$ue" "$(off_marker "$l")" && ((off++))
+    done < <(list_entries "$BACKUP_DIR/restic/includes.txt")
+  fi
+  mine=$(list_entries "$AMPM_CONF/includes.txt" | wc -l)
+  if [[ $USE_DEFAULT_LISTS == no ]]; then inc_summary="defaults off"
+  else inc_summary="$((n - off)) default paths"; ((off)) && inc_summary+=" · $off off"; fi
+  ((mine)) && inc_summary+=" · $mine added"
+  n=0
+  [[ $USE_DEFAULT_LISTS != no ]] && n=$(list_entries "$BACKUP_DIR/restic/excludes.txt" | wc -l)
+  mine=$(list_entries "$AMPM_CONF/excludes.txt" | wc -l)
+  if [[ $USE_DEFAULT_LISTS == no ]]; then exc_summary="defaults off"
+  else exc_summary="$n default patterns"; fi
+  ((mine)) && exc_summary+=" · $mine yours"
+}
+
+s_err=""
+s_validate() {
+  local k="$1" v="$2"
+  s_err=""
+  case "$v" in *[\"\$\`\\]*) s_err="Quotes, \$, \` and \\ can't be used here"; return 1 ;; esac
+  case "$k" in
+    *_SCHEDULE)
+      [[ -n "$v" ]] || { s_err="Enter a schedule, like daily"; return 1; }
+      if command -v systemd-analyze >/dev/null && ! systemd-analyze calendar "$v" >/dev/null 2>&1; then
+        s_err="\"$v\" isn't a schedule systemd understands. Try daily, hourly or Mon..Fri 18:00"; return 1
+      fi ;;
+  esac
+}
+
+s_set() { # s_set KEY VALUE: validate, save, reload
+  local k="$1" v="$2"
+  s_validate "$k" "$v" || { say "$s_err" "$RED"; return 1; }
+  [[ "${!k}" == "$v" ]] && return 0
+  set_setting "$k" "$v" || { say "Couldn't save $AMPM_CONF/config" "$RED"; return 1; }
+  load_settings
+  [[ $k == *_SCHEDULE ]] && sched_changed=yes
+  [[ $k == USE_DEFAULT_LISTS ]] && list_summaries
+  ((gen++))
+  say "✓ Saved"
+}
+
+s_move() {
+  local n=${#S_KEY[@]} i=$ssel k
+  for ((k = 0; k < n; k++)); do
+    i=$(( (i + $1 + n) % n ))
+    [[ ${S_TYPE[i]} != head && ${S_TYPE[i]} != gap ]] && { ssel=$i; return; }
+  done
+}
+
+s_adjust() { # ←/→ on the selected row
+  local k="${S_KEY[ssel]}" v
+  case "${S_TYPE[ssel]}" in
+    num)
+      v="${!k}"; [[ "$v" =~ ^[0-9]+$ ]] || v=0
+      v=$((v + $1)); ((v < 0)) && v=0
+      s_set "$k" "$v" ;;
+    bool)
+      [[ "${!k}" == no ]] && v=yes || v=no
+      s_set "$k" "$v" ;;
+    keep)
+      local -a opts; IFS=',' read -ra opts <<<"${S_OPTS[ssel]}"
+      local i cur=-1 n=${#opts[@]} now; now="$(keep_name)"
+      for i in "${!opts[@]}"; do [[ "${opts[i]}" == "$now" ]] && cur=$i; done
+      if ((cur < 0)); then ((${1} > 0)) && cur=0 || cur=$((n - 1))
+      else cur=$(( (cur + $1 + n) % n )); fi
+      keep_set "${opts[cur]}" ;;
+    choice)
+      local -a opts; IFS=',' read -ra opts <<<"${S_OPTS[ssel]}"
+      local i cur=-1 n=${#opts[@]}
+      for i in "${!opts[@]}"; do [[ "${opts[i]}" == "${!k}" ]] && cur=$i; done
+      if ((cur < 0)); then ((${1} > 0)) && cur=0 || cur=$((n - 1))
+      else cur=$(( (cur + $1 + n) % n )); fi
+      s_set "$k" "${opts[cur]}" ;;
+  esac
+}
+
+s_enter() {
+  local k="${S_KEY[ssel]}"
+  case "${S_TYPE[ssel]}" in
+    num|choice) sedit=1; input="${!k}" ;;
+    bool)       s_adjust 1 ;;
+    keep)
+      sedit=1 input=""
+      ((KEEP_LAST + KEEP_WEEKLY + KEEP_MONTHLY + KEEP_YEARLY == 0)) && input="$KEEP_DAILY" ;;
+    list)       list_open "$k" ;;
+    action)
+      suspend_ui
+      "${VISUAL:-${EDITOR:-nano}}" "$AMPM_CONF/config" "$AMPM_CONF/includes.txt" "$AMPM_CONF/excludes.txt"
+      resume_ui
+      local before="$BACKUP_SCHEDULE|$PRUNE_SCHEDULE"
+      load_settings; list_summaries; ((gen++))
+      [[ "$before" != "$BACKUP_SCHEDULE|$PRUNE_SCHEDULE" ]] && sched_changed=yes
+      say "✓ Reloaded your settings" ;;
+  esac
+}
+
+do_settings() {
+  ensure_settings_files >/dev/null
+  load_settings; list_summaries
+  mode=settings ssel=0 s_off=0 sedit=0 sched_changed=no flash=""
+  s_move 1
+}
+
+s_leave() {
+  mode=menu
+  if [[ $sched_changed == yes && $timers_on == yes ]]; then
+    start_job "Applying the new schedule" "$BIN/setup.sh" --timers
+  fi
+  sched_changed=no
+  load; build_menu
+}
+
+# --- List editor (What to back up / What to skip) -----------------------------
+lkind="" lsel=0 l_off=0 ledit=0
+LR_TEXT=() LR_KIND=() LR_ON=() LR_NOTE=()
+
+list_open() { lkind="$1"; lsel=0 l_off=0 ledit=0 flash=""; mode=list; list_build; }
+
+list_build() {
+  LR_TEXT=() LR_KIND=() LR_ON=() LR_NOTE=()
+  lr() { LR_TEXT+=("$1"); LR_KIND+=("$2"); LR_ON+=("${3:-}"); LR_NOTE+=("${4:-}"); }
+  local uf="$AMPM_CONF/$lkind.txt" ue="$AMPM_CONF/excludes.txt" l on note
+  if [[ $lkind == includes ]]; then lr "Add a path" add; else lr "Add a pattern" add; fi
+  local -a mine; mapfile -t mine < <(list_entries "$uf")
+  if ((${#mine[@]})); then
+    lr "" gap; lr "ADDED BY YOU" head
+    for l in "${mine[@]}"; do
+      note=""
+      [[ $lkind == includes ]] && ! compgen -G "$HOME/$l" >/dev/null && note="not on this machine"
+      # A default turned off from the other list shows up here as "$HOME/path".
+      # shellcheck disable=SC2016  # a literal $HOME in the file
+      [[ $lkind == excludes && "$l" == '$HOME/'* ]] \
+        && file_has "$BACKUP_DIR/restic/includes.txt" "${l#\$HOME/}" && note="a default turned off"
+      lr "$l" yours yes "$note"
+    done
+  fi
+  if [[ $USE_DEFAULT_LISTS != no ]]; then
+    lr "" gap; lr "AMPM DEFAULTS" head
+    while IFS= read -r l; do
+      on=yes note=""
+      if [[ $lkind == includes ]]; then
+        file_has "$ue" "$(off_marker "$l")" && { on=no; note="off"; }
+        [[ $on == yes ]] && ! compgen -G "$HOME/$l" >/dev/null && note="not on this machine"
+      fi
+      lr "$l" default "$on" "$note"
+    done < <(list_entries "$BACKUP_DIR/restic/$lkind.txt")
+  fi
+}
+
+l_move() {
+  local n=${#LR_TEXT[@]} i=$lsel k
+  for ((k = 0; k < n; k++)); do
+    i=$(( (i + $1 + n) % n ))
+    [[ ${LR_KIND[i]} != head && ${LR_KIND[i]} != gap ]] && { lsel=$i; return; }
+  done
+}
+
+l_help() {
+  local kind="${LR_KIND[lsel]}" on="${LR_ON[lsel]}" note="${LR_NOTE[lsel]}"
+  case "$lkind:$kind" in
+    includes:add) echo "Type a path inside your home folder, like Games/saves or ~/notes. Globs such as *.txt work." ;;
+    excludes:add) echo "Type a name (node_modules matches anywhere), a folder (~/Videos) or a pattern (*.mkv)." ;;
+    *:yours)
+      if [[ $note == "a default turned off" ]]; then echo "This turns off one of AMPM's default paths. d removes it, which turns the default back on."
+      elif [[ -n $note ]]; then echo "You added this, but it isn't on this machine yet. d removes it."
+      else echo "You added this. d removes it."; fi ;;
+    includes:default)
+      if [[ $on == no ]]; then echo "An AMPM default that you turned off. Space turns it back on."
+      elif [[ -n $note ]]; then echo "An AMPM default that isn't on this machine, so there's nothing to back up here. Space turns it off anyway."
+      else echo "An AMPM default. Space turns it off."; fi ;;
+    excludes:default) echo "An AMPM default, always skipped. Turn off \"Use AMPM's default lists\" to drop every default." ;;
+  esac
+}
+
+l_activate() { # space/enter on the selected row
+  local t="${LR_TEXT[lsel]}" ue="$AMPM_CONF/excludes.txt"
+  case "${LR_KIND[lsel]}" in
+    add) ledit=1; input="" ;;
+    default)
+      [[ $lkind == includes ]] || return
+      if [[ ${LR_ON[lsel]} == yes ]]; then file_add "$ue" "$(off_marker "$t")"; say "✓ Turned off $t"
+      else file_remove "$ue" "$(off_marker "$t")"; say "✓ Turned on $t"; fi
+      list_build ;;
+  esac
+}
+
+l_remove() {
+  [[ ${LR_KIND[lsel]} == yours ]] || return
+  local t="${LR_TEXT[lsel]}"
+  file_remove "$AMPM_CONF/$lkind.txt" "$t"
+  say "✓ Removed $t"
+  list_build
+  ((lsel >= ${#LR_TEXT[@]})) && lsel=$((${#LR_TEXT[@]} - 1))
+  [[ ${LR_KIND[lsel]} == head || ${LR_KIND[lsel]} == gap ]] && l_move -1
+}
+
+l_add() { # l_add <typed text>
+  local v="$1"
+  v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"   # trim
+  [[ -n "$v" ]] || { ledit=0; return; }
+  if [[ $lkind == includes ]]; then
+    v="${v#\~/}"; v="${v#\$HOME/}"; v="${v#"$HOME"/}"
+    [[ "$v" == /* || "$v" == ..* ]] && { say "Use a path inside your home folder, like Games/saves" "$RED"; return; }
+  else
+    [[ "$v" == \~/* ]] && v="\$HOME/${v#\~/}"
+    [[ "$v" == "$HOME/"* ]] && v="\$HOME/${v#"$HOME"/}"
+  fi
+  ledit=0
+  if file_has "$AMPM_CONF/$lkind.txt" "$v"; then say "$v is already in your list" "$ORANGE"; return; fi
+  file_add "$AMPM_CONF/$lkind.txt" "$v"
+  say "✓ Added $v"
+  list_build
+  local i; for i in "${!LR_TEXT[@]}"; do [[ ${LR_KIND[i]} == yours && ${LR_TEXT[i]} == "$v" ]] && lsel=$i; done
+}
+
+l_leave() { mode=settings; ledit=0 flash=""; list_summaries; ((gen++)); }
+
+# Shared text entry: returns 1 on enter, 2 on esc, 0 otherwise.
+edit_key() {
+  case "$key" in
+    "") return 1 ;;
+    "$E") return 2 ;;
+    $'\x7f'|$'\b') input="${input%?}" ;;
+    "$E"*) ;;
+    *) [[ "$key" == [[:print:]] ]] && input+="$key" ;;
+  esac
+  return 0
+}
+
+# --- Storage screen: where backups go ---------------------------------------------
+# A list of storages, and a form to add or change one. Secrets typed here go straight
+# into the system keyring (or a private file); they're never shown again.
+SR_NAME=()                       # list rows: storage name ("" = add, "-legacy" = old-style)
+stsel=0
+st_list_build() {
+  SR_NAME=()
+  local n
+  while read -r n; do SR_NAME+=("$n"); done < <(storage_names)
+  has_legacy && SR_NAME+=("-legacy")
+  SR_NAME+=("")
+  ((stsel < ${#SR_NAME[@]})) || stsel=0
+}
+do_storage() { mode=storage flash=""; st_list_build; }
+
+st_help() {
+  local n="${SR_NAME[stsel]}"
+  case "$n" in
+    "")      echo "Add another place to back up to: Cloudflare R2, any S3-compatible service, a folder (USB disk, NAS), or any restic repository." ;;
+    -legacy) echo "Your original credentials, in a plain-text file ($(short_path "$RESTIC_CONF/env")). Enter moves them into your system keyring as a storage and deletes the file. Space: back up here or not. u makes them current." ;;
+    *)       echo "● = backups go here (space switches it). Current = the storage you browse and restore from (u makes this one current). Enter changes its details." ;;
+  esac
+}
+
+st_toggle() {
+  local n="${SR_NAME[stsel]}"
+  [[ -n "$n" ]] || return
+  if [[ $n == "$LEGACY" ]]; then
+    if [[ $LEGACY_BACKUP_HERE == no ]]; then set_setting LEGACY_BACKUP_HERE yes; say "✓ Backups will go to old-style"
+    else set_setting LEGACY_BACKUP_HERE no; say "✓ Backups won't go to old-style"; fi
+    load_settings
+    [[ -z "$(backup_targets)" ]] && say "No storage is set to back up here now: backups will refuse to run" "$ORANGE"
+    return
+  fi
+  read_storage "$n"
+  if [[ $ST_BACKUP_HERE == no ]]; then ST_BACKUP_HERE=yes; say "✓ Backups will go to $n"
+  else ST_BACKUP_HERE=no; say "✓ Backups won't go to $n"; fi
+  write_storage
+  [[ -z "$(backup_targets)" ]] && say "No storage is set to back up here now: backups will refuse to run" "$ORANGE"
+}
+
+st_use() {
+  local n="${SR_NAME[stsel]}"
+  [[ -n "$n" ]] || return
+  set_setting STORAGE "$n"; load_settings
+  load; build_menu
+  [[ $n == "$LEGACY" ]] && n="old-style"
+  say "✓ $n is now the current storage"
+}
+
+st_activate() {
+  local n="${SR_NAME[stsel]}"
+  case "$n" in
+    "") form_open "" ;;
+    -legacy)
+      job_title="Move credentials into the keyring" job_rc=0 job_cancelled=no scroll=0 mode=run
+      : > "$tmp/log"
+      note "AMPM will save your storage details in $(short_path "$STORAGE_DIR")," \
+           "put the password and keys in your system keyring, check that it connects," \
+           "and then delete $(short_path "$RESTIC_CONF/env") and its password file."
+      confirm "Move them now?" st_migrate ;;
+    *) form_open "$n" ;;
+  esac
+}
+st_migrate() { job_return=storage; start_job "Moving credentials into the keyring" "$BIN/storage.sh" migrate; }
+
+# --- Storage form ------------------------------------------------------------------
+declare -A FV=() FSAVED=()       # field values; which secrets are already saved
+FKEY=() FLAB=() FTYPE=()                # rows: key, label, type (text|secret|choice|bool|action|gap|fixed)
+fsel=0 fedit=0 form_name="" form_orig_backup=""
+KIND_KEYS=(r2 s3 local other)
+KIND_LABELS=("Cloudflare R2" "S3-compatible" "Folder" "Other restic repository")
+
+kind_label() { local i; for i in "${!KIND_KEYS[@]}"; do [[ ${KIND_KEYS[i]} == "$1" ]] && echo "${KIND_LABELS[i]}"; done; }
+
+form_open() { # form_open NAME ("" = new)
+  form_name="$1" fsel=0 fedit=0 flash=""
+  FV=() FSAVED=()
+  if [[ -n "$1" ]]; then
+    read_storage "$1"
+    FV=([name]="$1" [kind]="$ST_KIND" [account]="$ST_ACCOUNT" [bucket]="$ST_BUCKET"
+        [endpoint]="$ST_ENDPOINT" [region]="$ST_REGION" [path]="$ST_PATH" [repository]="$ST_REPOSITORY"
+        [backup_name]="$ST_BACKUP_NAME" [backup_here]="$ST_BACKUP_HERE" [secrets]="$ST_SECRETS")
+    local f
+    for f in password aws_key_id aws_secret; do
+      python3 "$BIN/secret" get "$ST_SECRETS" "$1" "$f" >/dev/null 2>&1 && FSAVED[$f]=1
+    done
+  else
+    local here=yes; [[ -n "$(backup_targets)" ]] && here=no
+    FV=([name]="" [kind]=r2 [region]=auto [backup_name]="${RESTIC_HOST:-main}" [backup_here]="$here")
+  fi
+  form_orig_backup="${FV[backup_name]}"
+  mode=sform
+  form_build
+  fsel=$((${#FKEY[@]} - 1)); form_move 1          # first row you can change
+}
+
+form_build() {
+  FKEY=() FLAB=() FTYPE=()
+  row() { FKEY+=("$1"); FLAB+=("$2"); FTYPE+=("$3"); }
+  if [[ -z "$form_name" ]]; then row name "Name" text; else row name "Name" fixed; fi
+  row kind "Type" choice
+  case "${FV[kind]}" in
+    r2)    row account "Account ID" text; row bucket "Bucket" text ;;
+    s3)    row endpoint "Endpoint URL" text; row bucket "Bucket" text; row region "Region" text ;;
+    local) row path "Folder" text ;;
+    *)     row repository "Repository" text ;;
+  esac
+  if [[ ${FV[kind]} == r2 || ${FV[kind]} == s3 ]]; then
+    row aws_key_id "Access key ID" secret; row aws_secret "Secret access key" secret
+  fi
+  row password "Repository password" secret
+  row backup_name "Backup name" text
+  row backup_here "Back up here" bool
+  row "" "" gap
+  row save "Save and connect" action
+  if [[ -n "$form_name" ]]; then
+    [[ "$(current_storage)" != "$form_name" ]] && row use "Make this the current storage" action
+    row remove "Remove this storage" action
+  fi
+  ((fsel < ${#FKEY[@]})) || fsel=$((${#FKEY[@]} - 1))
+}
+
+form_move() {
+  local n=${#FKEY[@]} i=$fsel k
+  for ((k = 0; k < n; k++)); do
+    i=$(( (i + $1 + n) % n ))
+    [[ ${FTYPE[i]} != gap && ${FTYPE[i]} != fixed ]] && { fsel=$i; return; }
+  done
+}
+
+form_help() {
+  case "${FKEY[fsel]}" in
+    name)        echo "A short name for this storage, like r2, s3 or usb (lowercase letters, digits, - and _)." ;;
+    kind)        echo "Where backups go. ←→ switches between Cloudflare R2, any S3-compatible service, a folder (USB disk, NAS mount) and any other restic repository." ;;
+    account)     echo "Your Cloudflare Account ID, shown in the right sidebar of the R2 overview page." ;;
+    bucket)      echo "The bucket's name. Create it first in your provider's dashboard." ;;
+    endpoint)    echo "The S3 endpoint, e.g. https://s3.us-west-004.backblazeb2.com or https://s3.eu-central-1.amazonaws.com." ;;
+    region)      echo "The bucket's region, e.g. us-east-1. Use auto if your provider doesn't need one." ;;
+    path)        echo "A folder to keep backups in, e.g. /media/$USER/usb/ampm. It's created if it doesn't exist." ;;
+    repository)  echo "Any restic repository, e.g. sftp:me@nas:/srv/ampm or rest:https://host:8000/ampm." ;;
+    aws_key_id)  echo "The API token's Access Key ID. Saved in your $(form_backend_label), never in a file AMPM backs up." ;;
+    aws_secret)  echo "The API token's Secret Access Key. Saved in your $(form_backend_label), never in a file AMPM backs up." ;;
+    password)    echo "Encrypts everything in this storage. Use the same one on every machine that shares it, and keep it in a password manager: without it, the backups can't be read." ;;
+    backup_name) echo "Snapshots are grouped under this name. Keep it when rebuilding a machine to continue its history; change it to start a new backup set. Snapshots under the old name are kept." ;;
+    backup_here) echo "On: this storage is ticked by default when you back up, and scheduled backups and clean-ups include it. Off: you can still pick it for a single backup, or browse and restore from it." ;;
+    save)        echo "Saves these details, then connects. If there's no repository there yet, AMPM offers to create one." ;;
+    use)         echo "Browse, restore, delete and the status at the top will use this storage." ;;
+    remove)      echo "Removes this storage and its saved secrets from AMPM. The backups stored in it are not deleted." ;;
+  esac
+}
+form_backend_label() {
+  local b="${FV[secrets]:-}"
+  [[ -n "$b" ]] || b="$(python3 "$BIN/secret" probe 2>/dev/null)"
+  FV[secrets]="$b"
+  [[ $b == keyring ]] && echo "system keyring" || echo "private file in $(short_path "$RESTIC_CONF")"
+}
+
+form_value() { # display value for row $1
+  local k="${FKEY[$1]}"
+  case "${FTYPE[$1]}" in
+    choice) kind_label "${FV[kind]}" ;;
+    bool)   [[ "${FV[$k]}" == no ]] && echo off || echo on ;;
+    secret)
+      if [[ -n "${FV[$k]:-}" ]]; then local d; printf -v d '%*s' "${#FV[$k]}" ''; echo "${d// /•}"
+      elif [[ -n "${FSAVED[$k]:-}" ]]; then echo "saved"
+      else echo "not set"; fi ;;
+    action|gap) echo "" ;;
+    *)      echo "${FV[$k]:-}" ;;
+  esac
+}
+
+form_adjust() {
+  local k="${FKEY[fsel]}"
+  case "${FTYPE[fsel]}" in
+    choice)
+      local i cur=0 n=${#KIND_KEYS[@]}
+      for i in "${!KIND_KEYS[@]}"; do [[ ${KIND_KEYS[i]} == "${FV[kind]}" ]] && cur=$i; done
+      FV[kind]="${KIND_KEYS[(cur + $1 + n) % n]}"
+      form_build ;;
+    bool) [[ "${FV[$k]}" == no ]] && FV[$k]=yes || FV[$k]=no ;;
+  esac
+}
+
+form_enter() {
+  local k="${FKEY[fsel]}"
+  case "${FTYPE[fsel]}" in
+    text)   fedit=1; input="${FV[$k]:-}" ;;
+    secret) fedit=1; input="" ;;
+    choice) form_adjust 1 ;;
+    bool)   form_adjust 1 ;;
+    action)
+      case "$k" in
+        save)   form_save ;;
+        use)    set_setting STORAGE "$form_name"; load_settings; load; build_menu; form_build; form_move -1
+                say "✓ $form_name is now the current storage" ;;
+        remove) job_title="Remove storage $form_name" job_rc=0 job_cancelled=no scroll=0 mode=run
+                : > "$tmp/log"
+                note "AMPM will forget '$form_name' and its saved secrets." "The backups stored in it are not deleted."
+                confirm "Remove storage '$form_name'?" form_remove ;;
+      esac ;;
+  esac
+}
+form_remove() { job_return=storage; start_job "Removing $form_name" "$BIN/storage.sh" remove "$form_name"; }
+
+form_set() { # store a typed value
+  local k="${FKEY[fsel]}" v="$1"
+  case "$k" in
+    name)
+      valid_storage_name "$v" || { say "Use lowercase letters, digits, - and _ (up to 24 characters)" "$RED"; return 1; }
+      [[ -f "$STORAGE_DIR/$v.conf" ]] && { say "There's already a storage called $v" "$RED"; return 1; } ;;
+    backup_name)
+      [[ "$v" =~ ^[A-Za-z0-9._-]{1,40}$ ]] || { say "Use letters, digits, . - and _ (up to 40 characters)" "$RED"; return 1; } ;;
+    password|aws_key_id|aws_secret) [[ -n "$v" ]] || return 0 ;;
+    *) v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}" ;;
+  esac
+  FV[$k]="$v"
+}
+
+form_save() {
+  local missing=""
+  [[ -n "${FV[name]}" ]] || missing="a name"
+  read_storage ""
+  ST_NAME="${FV[name]}" ST_KIND="${FV[kind]}" ST_ACCOUNT="${FV[account]:-}" ST_BUCKET="${FV[bucket]:-}"
+  ST_ENDPOINT="${FV[endpoint]:-}" ST_REGION="${FV[region]:-auto}" ST_PATH="${FV[path]:-}"
+  ST_REPOSITORY="${FV[repository]:-}" ST_BACKUP_NAME="${FV[backup_name]}" ST_BACKUP_HERE="${FV[backup_here]}"
+  [[ -n "$missing" ]] || storage_complete || missing="the $(kind_label "$ST_KIND") details"
+  [[ -n "$missing" || -n "${FV[password]:-}" || -n "${FSAVED[password]:-}" ]] || missing="a repository password"
+  if [[ -z "$missing" && ($ST_KIND == r2 || $ST_KIND == s3) ]]; then
+    [[ -n "${FV[aws_key_id]:-}${FSAVED[aws_key_id]:-}" && -n "${FV[aws_secret]:-}${FSAVED[aws_secret]:-}" ]] \
+      || missing="the access key ID and secret"
+  fi
+  [[ -z "$missing" ]] || { say "Add $missing first" "$RED"; return; }
+
+  form_backend_label >/dev/null
+  ST_SECRETS="${FV[secrets]}"
+  local f
+  for f in password aws_key_id aws_secret; do
+    if [[ -n "${FV[$f]:-}" ]]; then
+      printf '%s' "${FV[$f]}" | python3 "$BIN/secret" set "$ST_SECRETS" "$ST_NAME" "$f" 2>"$tmp/secret_err" \
+        || { say "Couldn't save the secret: $(tail -n 1 "$tmp/secret_err")" "$RED"; return; }
+    fi
+  done
+  write_storage
+  [[ -n "$STORAGE" && -f "$STORAGE_DIR/$STORAGE.conf" ]] || { set_setting STORAGE "$ST_NAME"; load_settings; }
+  form_name="$ST_NAME"
+  local renamed=""
+  [[ -n "$form_orig_backup" && "$form_orig_backup" != "$ST_BACKUP_NAME" ]] && renamed=yes
+  form_note=""
+  job_return=storage
+  start_job "Connecting to $ST_NAME" "$BIN/storage.sh" check "$ST_NAME"
+  on_done=form_saved
+  on_fail=form_check_failed
+  [[ -n "$renamed" ]] && form_note="New backup set: the next backup to $ST_NAME is filed under '$ST_BACKUP_NAME'. Snapshots under '$form_orig_backup' are kept, and you can still restore them."
+}
+form_note=""
+form_saved() { [[ -n "$form_note" ]] && note "" "$form_note"; form_note=""; }
+form_check_failed() {
+  if [[ $1 == 10 ]]; then
+    decline_msg="Saved '$form_name', but there's no repository in it yet, so backups to it will fail. To create one later: Storage > $form_name > Save and connect."
+    confirm "Create a new, empty repository in '$form_name' with this password?" form_init
+  else
+    note "" "The details were saved. Press esc, fix them in Storage, and choose Save and connect again."
+  fi
+}
+form_init() { decline_msg=""; job_return=storage; start_job "Creating a repository in $form_name" "$BIN/storage.sh" init "$form_name"; on_done=form_saved; }
+
+panel_storage() {
+  panel_title "Storage"
+  local cur i n tag icon icol name label bname lw=$((pw - 6 - 2 - 12 - 14 - 16)) a b c d
+  cur="$(current_storage)"
+  # Column headings
+  fit "NAME" 12; a="$F"; fit "WHERE" "$lw"; b="$F"; fit "BACKUP NAME" 14; c="$F"
+  PANEL+=("      $DIM$a$b$c${SPACES:0:16}  ")
+  for i in "${!SR_NAME[@]}"; do
+    n="${SR_NAME[i]}"
+    if [[ -z "$n" ]]; then
+      pl "" ""
+      fit "+ Add storage" $((pw - 6))
+      if ((i == stsel)); then PANEL+=("  $RED▌$SEL_BG $BOLD$ORANGE$F$BG  ")
+      else PANEL+=("    $ORANGE$F  "); fi
+      continue
+    fi
+    if [[ $n == -legacy ]]; then
+      name="old-style" label="$(repo_label_legacy)" icon="●" icol="$ORANGE" tag="plain-text file"
+      [[ $LEGACY_BACKUP_HERE == no ]] && icon="○" icol="$FAINT"
+      [[ -z "$cur" ]] && tag="current"
+      # shellcheck source=/dev/null
+      bname="$(set -a; source "$RESTIC_CONF/env" 2>/dev/null; echo "${RESTIC_HOST:-main}")"
+    else
+      read_storage "$n"
+      name="$n" label="$(storage_label)" bname="$ST_BACKUP_NAME" icon="●" icol="$ORANGE" tag=""
+      [[ $ST_BACKUP_HERE == no ]] && icon="○" icol="$FAINT"
+      [[ $n == "$cur" ]] && tag="current"
+    fi
+    fit "$name" 11; a="$F "; fit "$label" $((lw - 2)); b="$F  "; fit "$bname" 13; c="$F "; fit "$tag" 16; d="$F"
+    if ((i == stsel)); then PANEL+=("  $RED▌$SEL_BG $icol$icon $BOLD$ORANGE$a$BG$SEL_BG$FG$b$c$AMBER$d$BG  ")
+    else PANEL+=("    $icol$icon $FG$a$b$DIM$c$AMBER$d  "); fi
+  done
+  panel_help "$(st_help)"
+}
+
+panel_form() {
+  if [[ -n "$form_name" ]]; then panel_title "Storage: $form_name"; else panel_title "Add storage"; fi
+  local room=$((ph - ${#PANEL[@]} - 5)) n=${#FKEY[@]} i v vcol s
+  for ((i = 0; i < n && i < room; i++)); do
+    case "${FTYPE[i]}" in
+      gap) pl "" ""; continue ;;
+      action)
+        fit "${FLAB[i]}" $((pw - 6)); s="$F"
+        local acol="$ORANGE"; [[ ${FKEY[i]} == remove ]] && acol="$RED"
+        if ((i == fsel)); then PANEL+=("  $RED▌$SEL_BG $BOLD$acol$s$BG  ")
+        else PANEL+=("    $acol$s  "); fi
+        continue ;;
+    esac
+    v="$(form_value "$i")" vcol="$FG"
+    [[ ${FTYPE[i]} == fixed ]] && vcol="$DIM"
+    [[ $v == "not set" ]] && vcol="$ORANGE"
+    [[ $v == saved ]] && vcol="$DIM"
+    if ((i == fsel)); then
+      vcol="$AMBER"
+      case "${FTYPE[i]}" in choice|bool) v="‹ $v ›" ;; esac
+      if ((fedit)); then
+        local shown="$input"
+        if [[ ${FTYPE[i]} == secret ]]; then printf -v shown '%*s' "${#input}" ''; shown="${shown// /•}"; fi
+        local room_in=$((pw - 40)); ((${#shown} > room_in)) && shown="…${shown: -$((room_in - 1))}"
+        v="$shown▏" vcol="$FG"
+      fi
+    fi
+    panel_row "$((i == fsel))" "${FLAB[i]}" 24 "$v" "$vcol"
+  done
+  panel_help "$(form_help)"
+}
+
+# --- Drawing -------------------------------------------------------------------
+spin=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
+tick=0
+desc_key="" desc=()
+PANEL=() pw=0 ph=0
+
+# Panel lines go into PANEL[], each exactly $pw columns wide.
+pl() { fit "$2" "$pw"; PANEL+=("$1$F"); }                    # pl <color> <text>
+pwrap() {                                                    # pwrap <color> <paragraph>
+  local line
+  local w=$((pw - 6)); ((w > 76)) && w=76                     # comfortable reading width
+  while IFS= read -r line; do pl "$1" "   $line"; done < <(fold -s -w "$w" <<<"$2")
+}
+
+panel_describe() {
+  local key="$sel:$pw:$gen"
+  if [[ "$key" != "$desc_key" ]]; then mapfile -t desc < <(describe); desc_key="$key"; fi
+  local d kind a b lab
+  for d in "${desc[@]}"; do
+    IFS='|' read -r kind a b <<<"$d"
+    case "$kind" in
+      T) pl "$BOLD$ORANGE" "   $a"; pl "" "" ;;
+      P) pwrap "$FG" "$a" ;;
+      D) pwrap "$DIM" "$a" ;;
+      E) pwrap "$RED" "$a" ;;
+      K) fit "   $a" 18; lab="$F"; fit "$b" $((pw - 18)); PANEL+=("$DIM$lab$FG$F") ;;
+      *) pl "" "" ;;
+    esac
+  done
+}
+
+panel_job() {
+  # Title, with the job's state on the right.
+  local state scol t
+  if [[ -n "$job_pid" ]]; then state="${spin[tick % ${#spin[@]}]} running"; scol="$ORANGE"
+  elif [[ $job_cancelled == yes ]]; then state="cancelled"; scol="$DIM"
+  elif [[ "$job_rc" == 0 ]]; then state="✓ done"; scol="$AMBER"
+  else state="✗ failed (exit $job_rc)"; scol="$RED"; fi
+  [[ $mode == input || $mode == confirm ]] && { state="waiting for you"; scol="$ORANGE"; }
+  fit "   $job_title" $((pw - 24)); t="$F"
+  fit "$state" 21; PANEL+=("$BOLD$ORANGE$t$BG$scol$F   ")
+  pl "" ""
+
+  # Progress bar while a backup runs.
+  if [[ -f "$tmp/progress" ]]; then
+    local pct="0" info="" cur="" bw=$((pw - 13)) filled pc
+    IFS=$'\t' read -r pct info cur < "$tmp/progress"
+    filled=$(awk -v p="${pct:-0}" -v w="$bw" 'BEGIN { f = int(p * w); if (f > w) f = w; print f }')
+    pc=$(awk -v p="${pct:-0}" 'BEGIN { printf "%3d%%", p * 100 }')
+    repeat "━" "$filled"; local bar_done="$R"
+    repeat "━" $((bw - filled))
+    PANEL+=("   $ORANGE$bar_done$FAINT$R$FG  $pc    ")
+    pl "$FG" "   $info"
+    pl "$DIM" "   $(short_path "$cur")"
+    pl "" ""
+  fi
+
+  # Output, newest at the bottom. ↑↓ scroll back through it.
+  local reserve=0
+  [[ $mode == input || $mode == confirm ]] && reserve=2
+  local room=$((ph - ${#PANEL[@]} - reserve))
+  local -a raw=() log=()
+  [[ -f "$tmp/log" ]] && mapfile -t raw < <(tail -n 2000 "$tmp/log")
+  local w=$((pw - 4)) l c i
+  for l in "${raw[@]}"; do     # wrap long lines, indenting the continuation
+    l="${l##*$'\r'}"; l="${l//$'\t'/    }"
+    l="${l//$'\e'\[*([0-9;?])[a-zA-Z]/}"; l="${l//[$'\e\a\b']/}"   # drop terminal control codes
+    while ((${#l} > w)); do log+=("${l:0:w}"); l="    ${l:w}"; done
+    log+=("$l")
+  done
+  local n=${#log[@]}
+  local max_scroll=$((n > room ? n - room : 0))
+  ((scroll > max_scroll)) && scroll=$max_scroll
+  local start=$((n - room - scroll)); ((start < 0)) && start=0
+  for ((i = start; i < n && i < start + room; i++)); do
+    l="${log[i]}"
+    case "$l" in
+      ✓*) c="$AMBER" ;;
+      '!'*|error*|Fatal*|*FAILED*) c="$RED" ;;
+      *) c="$FG" ;;
+    esac
+    pl "$c" "   $l"
+  done
+
+  # Question at the bottom of the panel.
+  if ((reserve)); then
+    while ((${#PANEL[@]} < ph - 1)); do pl "" ""; done
+    if [[ $mode == input ]]; then
+      local p="$prompt: " shown="$input" room_in
+      room_in=$((pw - 7 - ${#p}))
+      ((room_in < 8)) && { p=""; room_in=$((pw - 7)); }
+      ((${#shown} > room_in)) && shown="…${shown: -$((room_in - 1))}"
+      fit "" $((pw - 6 - ${#p} - ${#shown}))
+      PANEL+=("   $ORANGE› $FG$p$BOLD$shown$BG$ORANGE▏$F")
+    else
+      local q
+      fit "$prompt" $((pw - 14)); q="${F%"${F##*[! ]}"}"
+      fit "" $((pw - 12 - ${#q}))
+      PANEL+=("   $ORANGE› $FG$q  $BOLD${ORANGE}y$BG$DIM / $BOLD${ORANGE}n$BG$F")
+    fi
+  fi
+}
+
+# Title row with a short-lived message on the right ("✓ Saved", errors).
+panel_title() {
+  local t msg="" mcol="$AMBER"
+  ((SECONDS > flash_until)) && flash=""
+  # Confirmations show here; warnings and errors go in the help area, where they fit.
+  [[ -n "$flash" && "$flash_color" == "$AMBER" ]] && msg="$flash"
+  local mw=$((pw / 2))
+  fit "   $1" $((pw - mw - 3)); t="$F"
+  ((${#msg} > mw)) && msg="${msg:0:mw-1}…"
+  fit "" $((mw - ${#msg}))
+  PANEL+=("$BOLD$ORANGE$t$BG$F$mcol$msg   ")
+  pl "" ""
+}
+
+# Help text pinned to the bottom of the panel, so it never pushes rows around.
+panel_help() {
+  local w=$((pw - 6)) text="$1" col="$DIM"; ((w > 76)) && w=76
+  if [[ -n "$flash" && "$flash_color" != "$AMBER" ]]; then text="$flash" col="$flash_color"; fi
+  local -a lines; mapfile -t lines < <(fold -s -w "$w" <<<"$text")
+  ((${#lines[@]} > 3)) && lines=("${lines[@]:0:3}")
+  while ((${#PANEL[@]} < ph - 4)); do pl "" ""; done
+  pl "" ""
+  local l; for l in "${lines[@]}"; do pl "$col" "   $l"; done
+}
+
+# One selectable row: <selected 0|1> <label> <label width> <value> <value color>
+panel_row() {
+  local vw=$((pw - 4 - $3 - 2))
+  fit "$2" "$3"; local lab="$F"
+  fit "$4" "$vw"; local val="$F"
+  if (($1)); then PANEL+=("  $RED▌$SEL_BG $BOLD$ORANGE$lab$BG$SEL_BG$5$val$BG  ")
+  else PANEL+=("    $FG$lab$5$val  "); fi
+}
+
+panel_settings() {
+  panel_title "Settings"
+  local room=$((ph - ${#PANEL[@]} - 5)) n=${#S_KEY[@]} i v sel_row vcol
+  ((ssel < s_off)) && s_off=$ssel                          # keep the selection in view
+  ((ssel >= s_off + room)) && s_off=$((ssel - room + 1))
+  ((s_off > 0)) && [[ ${S_TYPE[s_off - 1]} == head ]] && ((ssel - s_off + 1 < room)) && ((s_off--))
+  for ((i = s_off; i < n && i < s_off + room; i++)); do
+    case "${S_TYPE[i]}" in
+      head) pl "$DIM" "   ${S_LABEL[i]}"; continue ;;
+      gap)  pl "" ""; continue ;;
+    esac
+    v="$(s_value "$i")" sel_row=0 vcol="$FG"
+    if ((i == ssel)); then
+      sel_row=1 vcol="$AMBER"
+      case "${S_TYPE[i]}" in
+        num|choice|bool|keep) v="‹ $v ›" ;;
+        list|action) v="$v  ›" ;;
+      esac
+      if ((sedit)); then
+        local room_in=$((pw - 40)) shown="$input"
+        ((${#shown} > room_in)) && shown="…${shown: -$((room_in - 1))}"
+        v="$shown▏" vcol="$FG"
+        [[ ${S_TYPE[i]} == keep ]] && v="$shown▏ days"
+      fi
+    else
+      case "${S_TYPE[i]}" in
+        list|action) vcol="$DIM" ;;
+        bool) [[ $v == off ]] && vcol="$DIM" ;;
+      esac
+    fi
+    panel_row "$sel_row" "${S_LABEL[i]}" 30 "$v" "$vcol"
+  done
+  panel_help "$(s_help "${S_KEY[ssel]}")"
+}
+
+panel_list() {
+  if [[ $lkind == includes ]]; then panel_title "What to back up"; else panel_title "What to skip"; fi
+  local room=$((ph - ${#PANEL[@]} - 5)) n=${#LR_TEXT[@]} i
+  ((lsel < l_off)) && l_off=$lsel
+  ((lsel >= l_off + room)) && l_off=$((lsel - room + 1))
+  local kind t note s icon icol col txt nt tw=$((pw - 6 - 2 - 22))
+  for ((i = l_off; i < n && i < l_off + room; i++)); do
+    kind="${LR_KIND[i]}" t="${LR_TEXT[i]}" note="${LR_NOTE[i]}" s=0 col="$FG"
+    ((i == lsel)) && s=1
+    case "$kind" in
+      head) pl "$DIM" "   $t"; continue ;;
+      gap)  pl "" ""; continue ;;
+      add)
+        if ((s && ledit)); then t="+ $input▏"; else t="+ $t"; fi
+        fit "$t" $((pw - 6))
+        if ((s)); then PANEL+=("  $RED▌$SEL_BG $BOLD$ORANGE$F$BG  ")
+        else PANEL+=("    $ORANGE$F  "); fi
+        continue ;;
+    esac
+    [[ $lkind == excludes ]] && t="${t/#\$HOME\//\~/}"
+    if [[ $kind == default && $lkind == excludes ]]; then icon="·" col="$DIM"
+    elif [[ ${LR_ON[i]} == no ]]; then icon="○" col="$DIM"
+    elif [[ -n $note ]]; then icon="●" col="$DIM"        # on, but not on this machine
+    else icon="●"; fi
+    icol="$ORANGE"; [[ $icon != ● || -n $note ]] && icol="$FAINT"
+    fit "$t" "$tw"; txt="$F"
+    fit "$note" 22; nt="$F"
+    if ((s)); then PANEL+=("  $RED▌$SEL_BG $icol$icon $BOLD$ORANGE$txt$BG$SEL_BG$DIM$nt$BG  ")
+    else PANEL+=("    $icol$icon $col$txt$DIM$nt  "); fi
+  done
+  panel_help "$(l_help)"
+}
+
+footer_keys() { # footer_keys "key|what" ...  -> $F (colored) and plain length in $FK
+  F="" FK=2
+  local kv
+  for kv in "$@"; do
+    F+="$ORANGE${kv%%|*} $DIM${kv#*|}   "
+    FK=$((FK + ${#kv} + 3))
+  done
+  F="  $F"
+}
+
+draw() {
+  local cols rows
+  cols=$(tput cols); rows=$(tput lines)
+  local o="$BG"
+  ((full)) && { o+="${E}[2J"; full=0; }
+
+  if ((cols < MIN_COLS || rows < MIN_ROWS)); then
+    fit "  AMPM needs a bigger window: at least ${MIN_COLS}×${MIN_ROWS} (now ${cols}×${rows})" "$cols"
+    printf '%s' "$o${E}[H$ORANGE$F${E}[J"
+    return
+  fi
+
+  local -a L=()
+  repeat "─" "$cols"; local rule="$FAINT$R"
+  local blank; fit "" "$cols"; blank="$F"
+
+  # Short windows drop the spacer lines so the menu still fits.
+  local gap=1; ((rows < 30)) && gap=0
+
+  # Header: logo on the left, where backups go on the right.
+  ((gap)) && L+=("$blank")
+  local right="" rplain=""
+  if [[ $configured == yes ]]; then
+    local repo="$repo_text" host="${RESTIC_HOST:-main}"
+    local max=$((cols - 21 - ${#host} - 12))
+    ((${#repo} > max)) && repo="…${repo: -$((max - 1))}"
+    rplain="${RESTIC_HOST:-main}  ·  $repo  "
+    right="$FG${RESTIC_HOST:-main}$DIM  ·  $FG$repo  "
+  fi
+  fit "" $((cols - 21 - ${#rplain}))
+  L+=("  $ORANGE▄▀█ █▀▄▀█ $SKY█▀█ █▀▄▀█$BG$F$right")
+  fit "   a more portable machine" $((cols - 22))
+  L+=("  $ORANGE█▀█ █ ▀ █ $SKY█▀▀ █ ▀ █$BG $DIM$F")
+  ((gap)) && L+=("$blank")
+  L+=("$rule")
+
+  # Status cards, in fixed columns.
+  local avail=$((cols - 4))
+  local -a cw=($((avail * 34 / 100)) $((avail * 16 / 100)) $((avail * 18 / 100)))
+  cw+=($((avail - cw[0] - cw[1] - cw[2])))
+  local -a lab=() val=() vc=()
+  if [[ $configured == no ]]; then
+    lab=("STATUS" "" "" ""); val=("not set up yet" "" "" ""); vc=("$ORANGE" "$FG" "$FG" "$FG")
+  else
+    lab=("LAST BACKUP" "SNAPSHOTS" "LATEST SIZE" "SCHEDULE")
+    local st="" n="" when="" ago="" size=""
+    [[ -f "$tmp/status" ]] && IFS=$'\t' read -r st n when ago size < "$tmp/status"
+    local sp="${spin[tick % ${#spin[@]}]}"
+    case "$st" in
+      ok)    val=("$when · $ago" "$n" "$size"); vc=("$FG" "$FG" "$FG") ;;
+      empty) val=("none yet" "0" "–"); vc=("$ORANGE" "$FG" "$FG") ;;
+      error) val=("can't reach storage" "–" "–"); vc=("$RED" "$DIM" "$DIM") ;;
+      attention) val=("storage needs attention" "–" "–"); vc=("$RED" "$DIM" "$DIM") ;;
+      *)     val=("$sp" "$sp" "$sp"); vc=("$ORANGE" "$ORANGE" "$ORANGE") ;;
+    esac
+    val+=("$timers_text")
+    if [[ $timers_on == yes ]]; then vc+=("$AMBER"); else vc+=("$DIM"); fi
+  fi
+  local a="  " b="  " i
+  for i in 0 1 2 3; do
+    fit "${lab[i]}" "${cw[i]}"; a+="$DIM$F"
+    fit "${val[i]}" $((cw[i] - 2)); b+="${vc[i]}$F  "
+  done
+  fit "" 2; a+="$F"; b+="$BG$F"
+  ((gap)) && L+=("$blank")
+  L+=("$a" "$b")
+  ((gap)) && L+=("$blank")
+  L+=("$rule")
+
+  # Body: menu on the left, panel on the right.
+  ph=$((rows - ${#L[@]} - 2))       # leaves room for the footer
+  pw=$((cols - MENU_W - 1))
+  PANEL=()
+  pl "" ""
+  case $mode in
+    menu)     panel_describe ;;
+    settings) panel_settings ;;
+    list)     panel_list ;;
+    pick)     panel_pick ;;
+    storage)  panel_storage ;;
+    sform)    panel_form ;;
+    *)        panel_job ;;
+  esac
+  while ((${#PANEL[@]} < ph)); do pl "" ""; done
+
+  local r label act m
+  for ((r = 0; r < ph; r++)); do
+    i=$((r - 1))
+    if ((i >= 0 && i < ${#items[@]})); then
+      label="${items[i]}" act="${acts[i]}"
+      if [[ -z "$act" ]]; then
+        fit "  $label" "$MENU_W"; m="$DIM$F"
+      elif ((i == sel)); then
+        fit " $label" $((MENU_W - 2))
+        if [[ $mode == menu ]]; then m="$RED▌$SEL_BG$BOLD$ORANGE$F$BG "
+        else m="$RED▌$SEL_BG$FG$F$BG "; fi
+      else
+        fit "  $label" "$MENU_W"
+        if [[ $mode == menu ]]; then m="$FG$F"; else m="$FAINT$F"; fi
+      fi
+    else
+      m="${SPACES:0:MENU_W}"
+    fi
+    L+=("$m$BG$FAINT│$BG${PANEL[r]:-}$BG")
+  done
+
+  # Footer: the keys that work right now.
+  L+=("$rule")
+  case $mode in
+    menu)    footer_keys "↑↓|move" "enter|select" "q|quit" ;;
+    input)   footer_keys "enter|ok" "esc|cancel" ;;
+    confirm) footer_keys "y|yes" "n|no" ;;
+    settings)
+      if ((sedit)); then footer_keys "enter|save" "esc|cancel"
+      else
+        case "${S_TYPE[ssel]}" in
+          list|action) footer_keys "↑↓|move" "enter|open" "esc|back" ;;
+          keep)        footer_keys "↑↓|move" "←→|change" "enter|type days" "esc|back" ;;
+          bool)        footer_keys "↑↓|move" "←→|change" "esc|back" ;;
+          *)           footer_keys "↑↓|move" "←→|change" "enter|type a value" "esc|back" ;;
+        esac
+      fi ;;
+    pick)    footer_keys "↑↓|move" "space|tick" "enter|start" "esc|cancel" ;;
+    storage)
+      case "${SR_NAME[stsel]}" in
+        "")      footer_keys "↑↓|move" "enter|add" "esc|back" ;;
+        -legacy) footer_keys "↑↓|move" "enter|move to keyring" "space|back up here" "u|make current" "esc|back" ;;
+        *)       footer_keys "↑↓|move" "enter|edit" "space|back up here" "u|make current" "esc|back" ;;
+      esac ;;
+    sform)
+      if ((fedit)); then footer_keys "enter|ok" "esc|cancel"
+      else
+        case "${FTYPE[fsel]}" in
+          choice|bool) footer_keys "↑↓|move" "←→|change" "esc|back without saving" ;;
+          action)      footer_keys "↑↓|move" "enter|select" "esc|back without saving" ;;
+          *)           footer_keys "↑↓|move" "enter|type" "esc|back without saving" ;;
+        esac
+      fi ;;
+    list)
+      if ((ledit)); then footer_keys "enter|add" "esc|cancel"
+      else
+        case "$lkind:${LR_KIND[lsel]}" in
+          *:add)            footer_keys "↑↓|move" "enter|add" "esc|back" ;;
+          *:yours)          footer_keys "↑↓|move" "d|remove" "esc|back" ;;
+          includes:default) footer_keys "↑↓|move" "space|on/off" "esc|back" ;;
+          *)                footer_keys "↑↓|move" "esc|back" ;;
+        esac
+      fi ;;
+    run)     if [[ -n "$job_pid" ]]; then footer_keys "x|cancel" "↑↓|scroll"
+             else footer_keys "esc|back" "↑↓|scroll" "q|quit"; fi ;;
+  esac
+  local keys="$F" path
+  path="$(short_path "$BACKUP_DIR")"
+  fit "" $((cols - FK - ${#path} - 2))
+  L+=("$keys$F$FAINT$path  ")
+
+  for ((r = 0; r < ${#L[@]} && r < rows; r++)); do
+    o+="${E}[$((r + 1));1H${L[r]}$BG${E}[K"   # clear the rest: a shorter line leaves no leftovers
+  done
+  printf '%s' "$o"
+}
+
+# --- Main loop -------------------------------------------------------------
+load
+build_menu
+enter_ui
+dirty=1 was_animating=no
+while true; do
+  poll_job
+  animating=no
+  [[ -n "$job_pid" ]] && animating=yes
+  [[ -n "$flash" ]] && animating=yes
+  [[ $configured == yes && ! -f "$tmp/status" ]] && animating=yes
+  # Redraw when fresh status arrives from the background.
+  status_now=""; [[ -f "$tmp/status" ]] && IFS= read -r status_now < "$tmp/status"
+  [[ "$status_now" != "${status_seen:-}" ]] && { dirty=1; status_seen="$status_now"; }
+  # While typing into a field, take in everything already waiting (a paste, fast typing)
+  # before redrawing, rather than redrawing the whole screen once per character.
+  typing=no
+  case $mode in
+    input) typing=yes ;;
+    sform) ((fedit)) && typing=yes ;;
+    settings) ((sedit)) && typing=yes ;;
+    list) ((ledit)) && typing=yes ;;
+  esac
+  if [[ $typing == yes ]] && read -t 0 2>/dev/null; then
+    :
+  elif ((dirty || full)) || [[ $animating == yes || $was_animating == yes ]]; then
+    draw; dirty=0
+  fi
+  was_animating=$animating
+
+  key=""
+  IFS= read -rsn1 -t 0.12 key || { ((tick++)); continue; }
+  if [[ "$key" == "$E" ]]; then
+    rest=""; IFS= read -rsn4 -t 0.02 rest || true
+    # Arrow and page keys start with "[" or "O"; anything else means Esc was pressed.
+    if [[ "$rest" == [\[O]* ]]; then key+="$rest"; fi
+  fi
+  dirty=1
+
+  case $mode in
+    menu)
+      case "$key" in
+        "${E}[A"|k) move -1 ;;
+        "${E}[B"|j) move 1 ;;
+        q|Q) exit 0 ;;
+        "") "${acts[sel]}" ;;
+      esac
+      ;;
+    run)
+      case "$key" in
+        "${E}[A"|k) ((scroll++)) ;;
+        "${E}[B"|j) ((scroll > 0)) && ((scroll--)) ;;
+        "${E}[5~") ((scroll += 10)) ;;
+        "${E}[6~") scroll=$((scroll > 10 ? scroll - 10 : 0)) ;;
+        x|X) cancel_job ;;
+        q|Q) [[ -z "$job_pid" ]] && exit 0 ;;
+        "$E"|""|"${E}[D"|h)
+          if [[ -z "$job_pid" ]]; then
+            mode="${job_return:-menu}" job_return=""
+            [[ $mode == storage ]] && st_list_build
+          fi ;;
+      esac
+      ;;
+    input)
+      case "$key" in
+        "") mode=run; "$on_submit" "$input" ;;
+        "$E") declined ;;
+        $'\x7f'|$'\b') input="${input%?}" ;;
+        "$E"*) ;;
+        *) [[ "$key" == [[:print:]] ]] && input+="$key" ;;
+      esac
+      ;;
+    confirm)
+      case "$key" in
+        y|Y) mode=run; "$on_yes" ;;
+        n|N|"$E"|"") declined ;;
+      esac
+      ;;
+    pick)
+      case "$key" in
+        "${E}[A"|k) pksel=$(( (pksel - 1 + ${#PK_NAME[@]} + 1) % (${#PK_NAME[@]} + 1) )) ;;
+        "${E}[B"|j) pksel=$(( (pksel + 1) % (${#PK_NAME[@]} + 1) )) ;;
+        " ") if ((pksel < ${#PK_NAME[@]})); then
+               [[ ${PK_ON[pksel]} == yes ]] && PK_ON[pksel]=no || PK_ON[pksel]=yes
+             fi ;;
+        "") pick_go ;;
+        "$E"|q|Q|"${E}[D"|h) mode=menu flash="" ;;
+      esac
+      ;;
+    storage)
+      case "$key" in
+        "${E}[A"|k) stsel=$(( (stsel - 1 + ${#SR_NAME[@]}) % ${#SR_NAME[@]} )) ;;
+        "${E}[B"|j) stsel=$(( (stsel + 1) % ${#SR_NAME[@]} )) ;;
+        " ") st_toggle ;;
+        u|U) st_use ;;
+        "") st_activate ;;
+        "$E"|q|Q|"${E}[D"|h) mode=menu flash=""; load; build_menu ;;
+      esac
+      ;;
+    sform)
+      if ((fedit)); then
+        edit_key; case $? in
+          1) form_set "$input" && fedit=0 ;;
+          2) fedit=0 ;;
+        esac
+      else
+        case "$key" in
+          "${E}[A"|k) form_move -1 ;;
+          "${E}[B"|j) form_move 1 ;;
+          "${E}[D"|h) form_adjust -1 ;;
+          "${E}[C"|l) form_adjust 1 ;;
+          ""|" ") form_enter ;;
+          "$E"|q|Q) mode=storage flash=""; st_list_build ;;
+        esac
+      fi
+      ;;
+    settings)
+      if ((sedit)); then
+        edit_key; case $? in
+          1) if [[ ${S_TYPE[ssel]} == keep ]]; then keep_days "$input" && sedit=0
+             else s_set "${S_KEY[ssel]}" "$input" && sedit=0; fi ;;
+          2) sedit=0 ;;
+        esac
+      else
+        case "$key" in
+          "${E}[A"|k) s_move -1 ;;
+          "${E}[B"|j) s_move 1 ;;
+          "${E}[D"|h) s_adjust -1 ;;
+          "${E}[C"|l) s_adjust 1 ;;
+          ""|" ") s_enter ;;
+          "$E"|q|Q) s_leave ;;
+        esac
+      fi
+      ;;
+    list)
+      if ((ledit)); then
+        edit_key; case $? in
+          1) l_add "$input" ;;
+          2) ledit=0 ;;
+        esac
+      else
+        case "$key" in
+          "${E}[A"|k) l_move -1 ;;
+          "${E}[B"|j) l_move 1 ;;
+          ""|" ") l_activate ;;
+          d|D|x|X|"${E}[3~") l_remove ;;
+          "$E"|q|Q|"${E}[D"|h) l_leave ;;
+        esac
+      fi
+      ;;
+  esac
+done

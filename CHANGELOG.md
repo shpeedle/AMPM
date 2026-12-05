@@ -1,0 +1,24 @@
+# Changelog
+
+All notable changes to AMPM. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-05
+
+The first release.
+
+### Added
+
+- Back up your home folder with restic, with sensible default include and exclude lists you can tailor.
+- Restore onto a new machine, even under a different username.
+- Several storages: Cloudflare R2, any S3-compatible service, a folder, or any restic repository. Secrets are kept in your system keyring.
+- `bin/ampm`, a full-screen terminal dashboard.
+- A command line for scripts and AI agents: `ampm COMMAND --json`, with no prompts, `--yes` before anything destructive, and documented exit codes. See [AGENTS.md](AGENTS.md).
+- Retention as one choice: keep snapshots for 1 week, 1 month, 6 months, 1 year or any number of days.
+- Scheduled backups and clean-ups with systemd timers.
+- `ampm verify` and **Check my backups**: a restore drill that checks the repository, restores random files into a temporary folder and verifies them, without touching your home folder.
+- `install.sh`: installs a checksum-verified (and, with `gh`, attestation-verified) release into `~/.local/share/ampm`, without sudo.
+
+[Unreleased]: https://github.com/shpeedle/AMPM/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/shpeedle/AMPM/releases/tag/v0.1.0

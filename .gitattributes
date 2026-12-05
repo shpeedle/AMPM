@@ -1,0 +1,7 @@
+# Left out of release archives (scripts/build-release.sh uses git archive).
+.github/        export-ignore
+test/           export-ignore
+scripts/        export-ignore
+.gitattributes  export-ignore
+docs/demo/ export-ignore
+docs/demo.gif export-ignore

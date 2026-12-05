@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:     # the release workflow runs these tests first
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint
+        run: |
+          shellcheck bin/*.sh bin/rs bin/ampm test/*.sh install.sh scripts/*.sh
+          python3 -m py_compile bin/secret bin/ampm-cli
+
+      - name: Install restic
+        env:
+          RESTIC_VERSION: 0.18.1
+        run: |
+          base="https://github.com/restic/restic/releases/download/v${RESTIC_VERSION}"
+          file="restic_${RESTIC_VERSION}_linux_amd64.bz2"
+          curl -fsSLO "$base/$file" -O "$base/SHA256SUMS"
+          grep " $file\$" SHA256SUMS | sha256sum -c -
+          bunzip2 "$file"
+          sudo install -m 755 "${file%.bz2}" /usr/local/bin/restic
+          restic version
+
+      - name: Smoke test
+        run: test/smoke.sh
+
+      - name: Dashboard test
+        run: |
+          command -v tmux >/dev/null || sudo apt-get install -y tmux
+          test/tui.sh
+
+      - name: Command line test
+        run: test/cli.sh
+
+      - name: Install test
+        run: test/install.sh

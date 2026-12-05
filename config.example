@@ -1,0 +1,36 @@
+# AMPM settings. bin/setup.sh copies this to ~/.config/ampm/config.
+# Everything here is optional: uncomment a line to change it. The values shown are the defaults.
+# This file is backed up (it lives in ~/.config), so your settings come back after a restore.
+# Credentials live separately in ~/.config/restic/, which is never backed up.
+
+# --- What to back up -------------------------------------------------------
+# Your own additions go in ~/.config/ampm/includes.txt and ~/.config/ampm/excludes.txt.
+# Set to "no" to ignore AMPM's default lists (restic/*.txt in the repo) and use only yours.
+#USE_DEFAULT_LISTS=yes
+
+# --- Retention: what bin/prune.sh keeps (per backup name). 0 turns a rule off. -
+# "Keep snapshots for" in the AMPM Settings screen sets these five for you.
+# N days on its own (only KEEP_DAILY=N) keeps one snapshot a day for N days.
+#KEEP_LAST=0        # the newest N snapshots, whatever their age
+#KEEP_DAILY=7       # the last snapshot of each of the last N days that have one
+#KEEP_WEEKLY=4
+#KEEP_MONTHLY=12
+#KEEP_YEARLY=0
+
+# After pruning, re-download and verify this share of the stored data.
+# Higher catches more corruption but costs download time (and egress, outside R2). 0 to skip.
+#CHECK_SUBSET=2%
+
+# --- Schedules, used by `bin/setup.sh --timers` (re-run it after changing these) ---
+# systemd calendar syntax: daily, hourly, weekly, "Mon..Fri 18:00", "*-*-* 03:00", ...
+# Check one with: systemd-analyze calendar "Sun 12:00"
+#BACKUP_SCHEDULE=daily
+#PRUNE_SCHEDULE="Sun 12:00"
+
+# --- Storage --------------------------------------------------------------
+# The storage you browse and restore from (see bin/storage.sh). Empty means the first one.
+#STORAGE=
+
+# --- Other ----------------------------------------------------------------
+# Desktop notification when a scheduled backup or prune fails.
+#NOTIFY=yes

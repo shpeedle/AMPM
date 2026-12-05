@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Drives the bin/ampm dashboard in tmux against a throwaway home folder and local
+# repository, and checks the Settings screen's "Keep snapshots for" row.
+#
+#   test/tui.sh     needs tmux, restic and python3; touches nothing outside a temp dir
+set -euo pipefail
+repo_dir="$(cd "$(dirname "$0")/.." && pwd)"
+work="$(mktemp -d)"
+sess="ampm-tui-$$"
+export TMUX_TMPDIR="$work"            # a private tmux server
+trap 'tmux kill-server 2>/dev/null || true; rm -rf "$work"' EXIT
+fail() { echo "FAIL: $*" >&2; echo "--- screen ---" >&2; screen >&2; exit 1; }
+
+home="$work/home"; conf="$home/.config/restic"
+mkdir -p "$conf" "$home/.config/ampm" "$home/Documents"
+echo hello > "$home/Documents/a.txt"
+echo test-password > "$conf/password"
+cat > "$conf/env" <<ENV
+RESTIC_REPOSITORY=$work/repo
+RESTIC_PASSWORD_FILE=$conf/password
+RESTIC_HOST=main
+ENV
+export HOME="$home" AMPM_SECRET_BACKEND=file
+"$repo_dir/bin/rs" init >/dev/null
+cfg="$home/.config/ampm/config"
+
+screen() { tmux capture-pane -p -t "$sess"; }
+wait_for() { # wait_for REGEX: until the screen shows it (5 s)
+  local i
+  for ((i = 0; i < 50; i++)); do screen | grep -qE -- "$1" && return 0; sleep 0.1; done
+  fail "screen never showed: $1"
+}
+key() { tmux send-keys -t "$sess" "$@"; sleep 0.2; }
+kept() { grep -E '^KEEP_' "$cfg" | cut -d'#' -f1 | tr -d ' ' | tr '\n' ' '; }
+
+tmux new-session -d -s "$sess" -x 140 -y 40 "$repo_dir/bin/ampm"
+wait_for "Back up now"
+
+# Open Settings and go to the "Keep snapshots for" row.
+for ((i = 0; i < 20; i++)); do screen | grep -qE '▌ Settings ' && break; key Down; done
+key Enter
+wait_for "Keep snapshots for"
+for ((i = 0; i < 10; i++)); do screen | grep -qE '▌ Keep snapshots for' && break; key Down; done
+wait_for "▌ Keep snapshots for +‹ 1 year ›"
+
+# ←→ steps through the simple choices and saves them.
+key Left
+wait_for "‹ 6 months ›"
+[[ "$(kept)" == "KEEP_LAST=0 KEEP_DAILY=7 KEEP_WEEKLY=4 KEEP_MONTHLY=6 KEEP_YEARLY=0 " ]] || fail "6 months saved as: $(kept)"
+key Right; key Right
+wait_for "‹ 1 week ›"
+
+# Enter types a number of days, shown with a "days" suffix; it starts from the current days.
+key Enter
+wait_for "Keep snapshots for +7▏ days"
+key BSpace
+key -l 30
+wait_for "30▏ days"
+key Enter
+wait_for "‹ 30 days ›"
+[[ "$(kept)" == "KEEP_LAST=0 KEEP_DAILY=30 KEEP_WEEKLY=0 KEEP_MONTHLY=0 KEEP_YEARLY=0 " ]] || fail "30 days saved as: $(kept)"
+
+# Anything but a positive whole number is refused, and nothing is saved.
+key Enter; key BSpace; key BSpace
+key -l 0
+key Enter
+wait_for "Enter a number of days"
+key Escape
+wait_for "‹ 30 days ›"
+[[ "$(kept)" == *"KEEP_DAILY=30 "* ]] || fail "a refused value changed the config: $(kept)"
+
+# Rules written by hand show as "custom".
+sed -i 's/^KEEP_LAST=0/KEEP_LAST=3/' "$cfg"
+key Escape                                   # back to the menu, then in again to reload
+wait_for "▌ Settings "
+key Enter
+wait_for "Keep snapshots for +custom"
+
+echo "dashboard test passed"
