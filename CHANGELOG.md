@@ -18,6 +18,7 @@ The first release.
 - Retention as one choice: keep snapshots for 1 week, 1 month, 6 months, 1 year or any number of days.
 - Scheduled backups and clean-ups with systemd timers.
 - `ampm verify` and **Check my backups**: a restore drill that checks the repository, restores random files into a temporary folder and verifies them, without touching your home folder.
+- A code of conduct, issue forms for bugs and feature requests, and Discussions for questions.
 - `install.sh`: installs a checksum-verified (and, with `gh`, attestation-verified) release into `~/.local/share/ampm`, without sudo.
 
 [Unreleased]: https://github.com/shpeedle/AMPM/compare/v0.1.0...HEAD

@@ -195,7 +195,7 @@ If you keep only 1 snapshot, a file you delete by mistake is gone after the next
 
 ## Contributing
 
-Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Please report security problems privately through the repo's **Security → Report a vulnerability** page, not in a public issue.
+Questions and ideas are welcome in [Discussions](https://github.com/shpeedle/AMPM/discussions), bug reports in [Issues](https://github.com/shpeedle/AMPM/issues), and pull requests too; see [CONTRIBUTING.md](CONTRIBUTING.md) and the [code of conduct](CODE_OF_CONDUCT.md). Please report security problems privately through the repo's **Security → Report a vulnerability** page, not in a public issue.
 
 ## License
 
