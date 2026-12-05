@@ -19,6 +19,7 @@ The first release.
 - Scheduled backups and clean-ups with systemd timers.
 - `ampm verify` and **Check my backups**: a restore drill that checks the repository, restores random files into a temporary folder and verifies them, without touching your home folder.
 - A code of conduct, issue forms for bugs and feature requests, and Discussions for questions.
+- A Nix flake: `nix run github:shpeedle/AMPM`, a package with every dependency (restic, Python, the keyring bindings), and an overlay. `nix flake check` runs the command-line tests against it.
 - `install.sh`: installs a checksum-verified (and, with `gh`, attestation-verified) release into `~/.local/share/ampm`, without sudo.
 
 [Unreleased]: https://github.com/shpeedle/AMPM/compare/v0.1.0...HEAD

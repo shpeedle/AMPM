@@ -5,6 +5,7 @@
 #   test/cli.sh     needs restic 0.17+ and python3; touches nothing outside a temp dir
 set -uo pipefail
 repo_dir="$(cd "$(dirname "$0")/.." && pwd)"
+AMPM="${AMPM:-$repo_dir/bin/ampm}"   # or another build, like the Nix package
 work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
 fail() { echo "FAIL: $*" >&2; [[ -n "${out:-}" ]] && echo "--- last output ---" >&2 && echo "$out" >&2; exit 1; }
 
@@ -15,7 +16,7 @@ echo hello > "$HOME/Documents/a.txt"
 echo key   > "$HOME/.ssh/id_test"
 
 # ampm ARGS...: run with --json; sets $out (stdout) and $rc.
-ampm() { out="$("$repo_dir/bin/ampm" "$@" --json 2>"$work/stderr")"; rc=$?; }
+ampm() { out="$("$AMPM" "$@" --json 2>"$work/stderr")"; rc=$?; }
 # field EXPR: evaluate a Python expression on the JSON output (as d).
 field() { python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(eval(sys.argv[1]))' "$1" <<<"$out"; }
 expect() { # expect RC: the last command exited with RC and printed valid JSON
@@ -30,7 +31,7 @@ ampm snapshots;                                     expect 5
 [[ "$(field 'd["error"]["code"]')" == not_configured ]] || fail "snapshots before setup should be not_configured"
 
 # Add a storage without prompts; the password comes from stdin.
-out="$(echo pw | "$repo_dir/bin/ampm" storage add usb --type local --path "$work/repo" --password-stdin --init --json)"; rc=$?
+out="$(echo pw | "$AMPM" storage add usb --type local --path "$work/repo" --password-stdin --init --json)"; rc=$?
 expect 0
 [[ "$(field 'd["connection"]')" == initialized ]]   || fail "storage add --init should create the repository"
 [[ "$(field 'd["storage"]["backup_here"]')" == True ]] || fail "the first storage should be backed up to"
@@ -73,6 +74,8 @@ ampm snapshots; [[ "$(field 'len(d["snapshots"])')" == 1 ]] || fail "forget with
 ampm forget deadbeef;                               expect 4
 ampm prune;                                         expect 0
 [[ "$(field 'd["deleted"]')" == 0 ]]                || fail "nothing should be pruned yet"
+ampm prune --yes;                                   expect 0   # what scheduled clean-ups run: also checks the data
+[[ "$(field 'd["deleted"]')" == 0 ]]                || fail "prune --yes with nothing old shouldn't delete"
 ampm backup --keep 1;                               expect 0
 ampm forget "$snap" --yes;                          expect 4   # --keep 1 already removed it
 
@@ -99,7 +102,7 @@ ampm exclude list;                                  expect 0
 # Storages and errors.
 ampm --storage nope status;                         expect 4
 ampm storage check usb;                             expect 0
-AMPM_PASSWORD=wrong "$repo_dir/bin/ampm" storage add bad --type local --path "$work/repo" --json >/dev/null; rc=$?
+AMPM_PASSWORD=wrong "$AMPM" storage add bad --type local --path "$work/repo" --json >/dev/null; rc=$?
 [[ $rc == 12 ]]                                     || fail "a wrong password should exit 12, got $rc"
 ampm storage remove bad;                            expect 3
 ampm storage remove bad --yes;                      expect 0
@@ -108,9 +111,9 @@ ampm commands;                                      expect 0
 [[ "$(field 'len(d["commands"])')" -ge 20 ]]        || fail "commands should describe every command"
 
 # Without --json, the same commands print text, and AMPM_JSON=1 turns JSON on.
-"$repo_dir/bin/ampm" status | grep -q '^Snapshots'  || fail "status should print text"
-AMPM_JSON=1 "$repo_dir/bin/ampm" status | python3 -c 'import json,sys; json.load(sys.stdin)' || fail "AMPM_JSON=1 should print JSON"
-"$repo_dir/bin/ampm" </dev/null >/dev/null 2>&1; [[ $? == 2 ]] || fail "ampm with no command and no terminal should exit 2"
+"$AMPM" status | grep -q '^Snapshots'  || fail "status should print text"
+AMPM_JSON=1 "$AMPM" status | python3 -c 'import json,sys; json.load(sys.stdin)' || fail "AMPM_JSON=1 should print JSON"
+"$AMPM" </dev/null >/dev/null 2>&1; [[ $? == 2 ]] || fail "ampm with no command and no terminal should exit 2"
 
 # A damaged repository is caught by the drill (last: it breaks the repository).
 chmod -R u+w "$work/repo/data"

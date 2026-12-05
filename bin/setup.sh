@@ -98,8 +98,23 @@ check_schedule() {
   fi
 }
 
+# The command the timers run. A path inside the Nix store disappears after an upgrade and
+# garbage collection, so there it must be an ampm on PATH (~/.nix-profile/bin/ampm,
+# /etc/profiles/per-user/$USER/bin/ampm, ...), not this copy.
+timer_command() {
+  local a; a="$(command -v ampm 2>/dev/null || true)"
+  if [[ "$BACKUP_DIR" == /nix/store/* ]]; then
+    [[ -n "$a" && "$a" != /nix/store/* ]] \
+      || die "scheduled backups need AMPM installed (nix profile install, home-manager or NixOS), not just run from the Nix store"
+    echo "$a"
+  else
+    echo "$BACKUP_DIR/bin/ampm"
+  fi
+}
+
 install_timers() {
-  command -v systemctl >/dev/null || die "scheduled backups need systemd; run bin/backup.sh from cron instead"
+  command -v systemctl >/dev/null || die "scheduled backups need systemd; run 'ampm backup' from cron instead"
+  local cmd; cmd="$(timer_command)"
   load_env
   check_schedule "$BACKUP_SCHEDULE" BACKUP_SCHEDULE
   check_schedule "$PRUNE_SCHEDULE" PRUNE_SCHEDULE
@@ -113,7 +128,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=$BACKUP_DIR/bin/backup.sh
+ExecStart=$cmd backup
 Nice=10
 IOSchedulingClass=idle
 EOF
@@ -137,7 +152,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=$BACKUP_DIR/bin/prune.sh
+ExecStart=$cmd prune --yes
 Nice=10
 IOSchedulingClass=idle
 EOF

@@ -45,3 +45,15 @@ jobs:
 
       - name: Install test
         run: test/install.sh
+
+  nix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v31
+
+      - name: Build and test the Nix package
+        run: nix flake check -L
+
+      - name: Run it
+        run: nix run . -- --version

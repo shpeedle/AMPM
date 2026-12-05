@@ -35,6 +35,24 @@ curl -fsSL https://github.com/shpeedle/AMPM/releases/latest/download/install.sh 
 
 The installer needs no sudo. It downloads the latest release, checks it against the release's published SHA256 checksums, and puts AMPM in `~/.local/share/ampm` with an `ampm` command in `~/.local/bin`. If you have the [GitHub CLI](https://cli.github.com), it also checks GitHub's build attestation, which proves the release was built from this repo. Prefer to read it first? Download [`install.sh`](install.sh), look it over, and run `bash install.sh`. `bash install.sh --uninstall` removes AMPM again; your settings and backups stay.
 
+**On Nix or NixOS**, use the flake instead:
+
+```bash
+nix run github:shpeedle/AMPM               # try it
+nix profile install github:shpeedle/AMPM   # install it
+```
+
+or add it to your configuration (it brings restic, Python and the keyring bindings with it):
+
+```nix
+# flake.nix inputs:
+ampm.url = "github:shpeedle/AMPM";
+# NixOS (environment.systemPackages) or home-manager (home.packages):
+ampm.packages.${pkgs.stdenv.hostPlatform.system}.default
+```
+
+There's also `ampm.overlays.default`, which adds `pkgs.ampm`. Scheduled backups need `ampm` installed (not just `nix run`), so they keep working after upgrades and garbage collection.
+
 Then, in a normal terminal (it asks questions):
 
 ```bash

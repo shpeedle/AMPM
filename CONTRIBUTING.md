@@ -11,6 +11,7 @@ test/smoke.sh                          # back up and restore a fake home folder 
 test/tui.sh                            # drive the bin/ampm dashboard in tmux
 test/cli.sh                            # the command line: JSON output, exit codes, --yes
 test/container.sh                      # all of the above in a throwaway podman/docker container
+nix flake check                        # build the Nix package and run test/cli.sh against it
 ```
 
 All of them run in CI on every pull request. The tests need restic 0.17+ and python3 (and tmux for `test/tui.sh`). They use a local repository in a temp dir and never touch your real config or storage. `test/container.sh` is the safest way to run them, since nothing runs on your own machine; `test/container.sh bash` gives you a shell there to try things by hand.
