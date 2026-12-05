@@ -5,7 +5,7 @@ Thanks for helping! AMPM is meant to stay small: a few readable bash scripts aro
 ## Before you open a pull request
 
 ```bash
-shellcheck bin/*.sh bin/rs test/*.sh   # lint (config in .shellcheckrc)
+shellcheck bin/*.sh bin/rs bin/ampm test/*.sh   # lint (config in .shellcheckrc)
 test/smoke.sh                          # back up and restore a fake home folder in a temp dir
 ```
 

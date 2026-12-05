@@ -33,6 +33,8 @@ bin/setup.sh       # installs restic, asks for storage details + a password, cre
 bin/backup.sh      # first backup; later ones only upload what changed
 ```
 
+After that, `bin/ampm` opens a menu for everything else.
+
 **3. Save these in your password manager.** They're stored only in `~/.config/restic/`, which is **not** backed up, and you need them to restore:
 
 - the storage details (for R2: Account ID, bucket name, Access Key ID, Secret Access Key)
@@ -102,7 +104,11 @@ To check what a change does before uploading anything, run `bin/backup.sh --dry-
 
 ## Everyday commands
 
-Every script takes `--help`. `bin/rs` is plain restic with your credentials loaded.
+The easiest way is **`bin/ampm`**, a full-screen terminal dashboard. It shows your storage, last backup, snapshot count and schedule at the top, a menu on the left, and on the right what the selected action does. When you run an action, its live output appears in that same panel, including a progress bar for backups. It asks before anything is deleted or overwritten.
+
+Keys: `↑↓` (or `j`/`k`) to move, `enter` to select, `esc` to go back, `x` to cancel a running job, `q` to quit. It needs a window of at least 78×24.
+
+Every menu item runs one of the scripts below, which you can also use directly. Every script takes `--help`. `bin/rs` is plain restic with your credentials loaded.
 
 ```bash
 bin/backup.sh                    # back up now

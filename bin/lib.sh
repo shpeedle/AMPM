@@ -57,6 +57,36 @@ list_files() {
   [[ ! -f "$AMPM_CONF/$name" ]] || echo "$AMPM_CONF/$name"
 }
 
+# Give people a place to tailor AMPM without editing the repo.
+ensure_settings_files() {
+  mkdir -p "$AMPM_CONF"
+  if [[ ! -f "$AMPM_CONF/config" ]]; then
+    cp "$BACKUP_DIR/config.example" "$AMPM_CONF/config"
+    echo "Created $AMPM_CONF/config (retention, schedules and more; all optional)"
+  fi
+  if [[ ! -f "$AMPM_CONF/includes.txt" ]]; then
+    cat > "$AMPM_CONF/includes.txt" <<'EOF'
+# Extra paths to back up, added to AMPM's defaults (restic/includes.txt in the repo).
+# One per line, relative to $HOME. Globs are allowed; missing paths are skipped.
+# Examples:
+#   Games/saves
+#   .local/share/my-app
+EOF
+    echo "Created $AMPM_CONF/includes.txt (extra paths to back up)"
+  fi
+  if [[ ! -f "$AMPM_CONF/excludes.txt" ]]; then
+    cat > "$AMPM_CONF/excludes.txt" <<'EOF'
+# Extra restic exclude patterns, added to AMPM's defaults (restic/excludes.txt in the repo).
+# $HOME is expanded. A name with no slash matches anywhere. This is also how you
+# drop a default include you don't want. Examples:
+#   $HOME/Videos
+#   $HOME/Downloads
+#   *.mkv
+EOF
+    echo "Created $AMPM_CONF/excludes.txt (extra things to skip)"
+  fi
+}
+
 notify() {
   echo "$*" >&2
   if [[ "$NOTIFY" != no ]] && command -v notify-send >/dev/null; then
