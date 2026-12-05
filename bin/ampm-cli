@@ -621,16 +621,16 @@ def cmd_prune(a):
     text = "\n".join(f"'{p['storage']}': keeps {p['keep']}, deletes {len(p['remove'])}"
                      + "".join(f"\n  {x['id']}  {x['time'][:16].replace('T', ' ')}  {x['backup_name']}" for x in p["remove"])
                      for p in plans)
-    if a.dry_run or n == 0:
+    if a.dry_run or (n == 0 and not a.yes):
         return {"dry_run": a.dry_run, "policy": policy, "plans": plans, "deleted": 0}, (
             text if n else "✓ Nothing to clean up: the retention policy keeps every snapshot.")
-    if not a.yes:
+    if n and not a.yes:
         raise Fail("confirmation_required", f"clean-up permanently deletes {n} snapshot(s)",
                    "run again with --yes to delete them", policy=policy, plans=plans)
+    # With --yes, run the full clean-up everywhere, even with nothing to delete: it also
+    # re-checks a sample of the stored data (CHECK_SUBSET). Scheduled clean-ups rely on that.
     worst = 0
     for p in plans:
-        if not p["remove"]:
-            continue
         log(f"→ Cleaning up '{p['storage']}'")
         r = script("prune.sh", env=target_env(p["storage"]))
         p["ok"] = r.returncode == 0
@@ -639,7 +639,8 @@ def cmd_prune(a):
     if worst:
         raise restic_failure(worst) if worst in RESTIC_CODES else Fail(
             "failed", "clean-up or the data check after it failed; see the log above", **data)
-    return data, f"✓ Deleted {n} snapshot(s)\n{text}"
+    return data, (f"✓ Deleted {n} snapshot(s)\n{text}" if n else
+                  f"✓ Nothing to delete; checked {s['check_subset']} of the stored data")
 
 
 # --- storage -----------------------------------------------------------------------

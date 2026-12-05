@@ -241,7 +241,7 @@ load_env() {
 # (or commented-out) line so the file keeps its comments.
 set_setting() {
   mkdir -p "$AMPM_CONF"
-  [[ -f "$AMPM_CONF/config" ]] || cp "$BACKUP_DIR/config.example" "$AMPM_CONF/config"
+  [[ -f "$AMPM_CONF/config" ]] || install -m 644 "$BACKUP_DIR/config.example" "$AMPM_CONF/config"
   python3 - "$AMPM_CONF/config" "$1" "$2" <<'PY'
 import os, re, sys
 path, key, val = sys.argv[1:]
@@ -274,7 +274,7 @@ list_files() {
 ensure_settings_files() {
   mkdir -p "$AMPM_CONF"
   if [[ ! -f "$AMPM_CONF/config" ]]; then
-    cp "$BACKUP_DIR/config.example" "$AMPM_CONF/config"
+    install -m 644 "$BACKUP_DIR/config.example" "$AMPM_CONF/config"   # writable even from a read-only install
     echo "Created $AMPM_CONF/config (retention, schedules and more; all optional)"
   fi
   if [[ ! -f "$AMPM_CONF/includes.txt" ]]; then
