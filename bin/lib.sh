@@ -9,6 +9,8 @@ STORAGE_DIR="$AMPM_CONF/storage"
 export PATH="$HOME/.local/bin:$PATH"
 
 die() { echo "error: $*" >&2; exit 1; }
+# die_with CODE HINT MESSAGE: like die, with an exit code and a "hint:" line for what to do.
+die_with() { echo "error: $3" >&2; [[ -z "$2" ]] || echo "hint: $2" >&2; exit "$1"; }
 
 # Print the comment block at the top of the calling script when -h/--help is passed.
 help_if_asked() {
@@ -81,7 +83,10 @@ keep_plain() { # the current policy in words
 # A storage is a named place backups go (Cloudflare R2, S3, a folder, ...). Its details
 # are in $STORAGE_DIR/NAME.conf; its password and keys are in the system keyring (or,
 # without one, in $RESTIC_CONF/storage/NAME.secrets). Setting AMPM_STORAGE=NAME picks one
-# for a single command, and AMPM_BACKUP_NAME=NAME a different backup name. Before storages, credentials lived in $RESTIC_CONF/env: that
+# for a single command, and AMPM_BACKUP_NAME=NAME a different backup name.
+# Instead of saving them, a storage can fetch its secrets each time from a command
+# (ST_PASSWORD_COMMAND, ST_KEYS_COMMAND: a password manager or vault) or, for S3 keys,
+# from an AWS profile (ST_AWS_PROFILE, SSO included). Before storages, credentials lived in $RESTIC_CONF/env: that
 # still works, as one unnamed storage, until you move it with bin/storage.sh migrate.
 
 storage_names() {
@@ -98,6 +103,7 @@ valid_storage_name() { [[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,23}$ ]]; }
 read_storage() {
   ST_NAME="$1" ST_KIND="" ST_REPOSITORY="" ST_BACKUP_NAME="main" ST_REGION="auto"
   ST_BACKUP_HERE="yes" ST_SECRETS="file" ST_ACCOUNT="" ST_BUCKET="" ST_ENDPOINT="" ST_PATH=""
+  ST_PASSWORD_COMMAND="" ST_KEYS_COMMAND="" ST_AWS_PROFILE=""
   [[ -f "$STORAGE_DIR/$1.conf" ]] || return 1
   # shellcheck source=/dev/null
   source "$STORAGE_DIR/$1.conf"
@@ -140,8 +146,10 @@ write_storage() {
   local k
   {
     echo "# AMPM storage \"$ST_NAME\". Its password and keys are not here: they're in"
-    echo "# $( [[ $ST_SECRETS == keyring ]] && echo "your system keyring" || echo "$RESTIC_CONF/storage/$ST_NAME.secrets" )."
-    for k in KIND REPOSITORY BACKUP_NAME REGION BACKUP_HERE SECRETS ACCOUNT BUCKET ENDPOINT PATH; do
+    echo "# $( [[ $ST_SECRETS == keyring ]] && echo "your system keyring" || echo "$RESTIC_CONF/storage/$ST_NAME.secrets" ),"
+    echo "# or come from the commands or AWS profile below."
+    for k in KIND REPOSITORY BACKUP_NAME REGION BACKUP_HERE SECRETS ACCOUNT BUCKET ENDPOINT PATH \
+             PASSWORD_COMMAND KEYS_COMMAND AWS_PROFILE; do
       local v="ST_$k"
       printf 'ST_%s=%q\n' "$k" "${!v}"
     done
@@ -212,7 +220,8 @@ loaded_label() {
 
 load_env() {
   load_settings
-  unset RESTIC_PASSWORD RESTIC_PASSWORD_FILE RESTIC_PASSWORD_COMMAND AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+  unset RESTIC_PASSWORD RESTIC_PASSWORD_FILE RESTIC_PASSWORD_COMMAND AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY \
+    AWS_SESSION_TOKEN
   local name; name="$(current_storage)" || exit 1
   if [[ -n "$name" ]]; then
     read_storage "$name"
@@ -222,6 +231,7 @@ load_env() {
     exports="$(python3 "$BACKUP_DIR/bin/secret" export "$ST_SECRETS" "$name")" \
       || die "couldn't read the secrets for storage '$name'"
     eval "$exports"
+    fetch_secrets "$name"
     [[ -n "${RESTIC_PASSWORD:-}" ]] \
       || die "no password saved for storage '$name' (add it in bin/ampm > Storage)"
     AMPM_STORAGE_NAME="$name"
@@ -235,6 +245,75 @@ load_env() {
   else
     die "no storage set up yet, run bin/setup.sh first"
   fi
+}
+
+# Where the loaded storage's password and S3 keys come from, as two words, like
+# "keyring aws_profile". Each is keyring, file, command or aws_profile; the keys are
+# "none" for storages that don't use any.
+secret_sources() {
+  local pw="$ST_SECRETS" keys=none
+  [[ -n "$ST_PASSWORD_COMMAND" ]] && pw="command"
+  if [[ -n "$ST_AWS_PROFILE" ]]; then keys=aws_profile
+  elif [[ -n "$ST_KEYS_COMMAND" ]]; then keys="command"
+  elif [[ $ST_KIND == r2 || $ST_KIND == s3 ]]; then keys="$ST_SECRETS"; fi
+  echo "$pw $keys"
+}
+
+# The command that prints S3 keys for the loaded storage, if they aren't saved.
+keys_command() {
+  if [[ -n "$ST_AWS_PROFILE" ]]; then
+    printf 'aws configure export-credentials --format process --profile %q' "$ST_AWS_PROFILE"
+  else
+    printf '%s' "$ST_KEYS_COMMAND"
+  fi
+}
+
+# fetch_secrets NAME: run the storage's password and keys commands, if it has any, and
+# export what they print. A command that fails (a vault that's locked, an AWS SSO
+# login that expired) exits 13 with a hint, and a notification for scheduled backups.
+SECRET_COMMAND_TIMEOUT="${AMPM_SECRET_TIMEOUT:-60}"
+fetch_secrets() {
+  local name="$1" out err cmd hint
+  err="$(mktemp)"
+  if [[ -n "$ST_PASSWORD_COMMAND" ]]; then
+    if out="$(run_secret_command "$ST_PASSWORD_COMMAND" 2>"$err")" && [[ -n "$out" ]]; then
+      export RESTIC_PASSWORD="$out"
+    else
+      secrets_failed "$err" "couldn't get the password for storage '$name' from its password command" \
+        "unlock your password manager (or check the command: ampm storage list --json), then try again"
+    fi
+  fi
+  cmd="$(keys_command)"
+  if [[ -n "$cmd" ]]; then
+    if out="$(run_secret_command "$cmd" 2>"$err")" \
+        && out="$(printf '%s' "$out" | python3 "$BACKUP_DIR/bin/secret" parse-keys 2>>"$err")"; then
+      eval "$out"
+    elif [[ -n "$ST_AWS_PROFILE" ]]; then
+      hint="sign in: aws sso login --profile $ST_AWS_PROFILE"
+      grep -q "could not be found" "$err" && hint="add the profile '$ST_AWS_PROFILE' to ~/.aws/config (aws configure sso), or pick another"
+      command -v aws >/dev/null || hint="install the AWS CLI (version 2), which AMPM uses to read the profile"
+      secrets_failed "$err" "couldn't get the keys for storage '$name' from AWS profile '$ST_AWS_PROFILE'" "$hint"
+    else
+      secrets_failed "$err" "couldn't get the keys for storage '$name' from its keys command" \
+        "unlock your password manager (or check the command), then try again"
+    fi
+  fi
+  rm -f "$err"
+}
+# --foreground keeps the terminal usable for vaults that ask for a passphrase there.
+run_secret_command() {
+  timeout --foreground "$SECRET_COMMAND_TIMEOUT" bash -c "$1"; local rc=$?
+  ((rc == 124)) && echo "it didn't finish within ${SECRET_COMMAND_TIMEOUT}s" >&2
+  return $rc
+}
+secrets_failed() { # ERRFILE MESSAGE HINT
+  local why
+  # 127: the command wasn't found, so unlocking anything won't help.
+  grep -q 'command not found' "$1" && set -- "$1" "$2" "install the program it runs, or fix the command (see: ampm storage list --json)"
+  why="$(grep -v '^[[:space:]]*$' "$1" | tail -n 1)"; rm -f "$1"
+  why="${why#error: }"
+  [[ -n "${AMPM_NOTIFY_FAILURE:-}" ]] && notify "$AMPM_NOTIFY_FAILURE: $2${3:+. $3}" 2>/dev/null
+  die_with 13 "$3" "$2${why:+ ($why)}"
 }
 
 # set_setting KEY VALUE: write KEY=value into $AMPM_CONF/config, replacing the existing

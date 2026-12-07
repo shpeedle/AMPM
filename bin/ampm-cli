@@ -29,13 +29,14 @@ try:
 except OSError:
     VERSION = "unknown"
 
-# Exit codes. 10 and 12 are restic's own, passed through.
+# Exit codes. 10, 11 and 12 are restic's own, passed through; 13 is AMPM's (lib.sh).
 EXIT = {
     "ok": 0, "failed": 1, "usage": 2, "confirmation_required": 3, "not_found": 4,
     "not_configured": 5, "no_repository": 10, "repository_locked": 11,
-    "wrong_password": 12, "cancelled": 130,
+    "wrong_password": 12, "credentials_unavailable": 13, "cancelled": 130,
 }
-RESTIC_CODES = {10: "no_repository", 11: "repository_locked", 12: "wrong_password", 130: "cancelled"}
+RESTIC_CODES = {10: "no_repository", 11: "repository_locked", 12: "wrong_password",
+                13: "credentials_unavailable", 130: "cancelled"}
 
 
 class Fail(Exception):
@@ -64,10 +65,20 @@ def bash(script, *args, env=None, check=True):
     return r.stdout
 
 
+def last_error(stderr):
+    """The last error line in a script's stderr, and the "hint:" line after it, if any."""
+    lines = [l for l in (stderr or "").strip().splitlines() if l.strip()]
+    hint = None
+    if lines and lines[-1].startswith("hint: "):
+        hint = lines.pop()[6:]
+    return (lines[-1] if lines else None), hint
+
+
 def lib_failure(stderr, rc=1):
-    lines = [l for l in stderr.strip().splitlines() if l.strip()]
-    msg = lines[-1] if lines else f"failed (exit {rc})"
-    msg = re.sub(r"^error: ", "", msg)
+    msg, hint = last_error(stderr)
+    msg = re.sub(r"^error: ", "", msg or f"failed (exit {rc})")
+    if rc == 13:
+        return Fail("credentials_unavailable", msg, hint)
     if "no storage set up yet" in msg:
         return Fail("not_configured", "no storage is set up yet",
                     "add one: ampm storage add NAME --type r2|s3|local|other ... (see ampm storage add --help)")
@@ -104,6 +115,8 @@ def restic(env, *args, check=True):
 
 def restic_failure(rc, stderr=""):
     code = RESTIC_CODES.get(rc, "failed")
+    if code == "credentials_unavailable":
+        return lib_failure(stderr, rc)
     lines = [l for l in (stderr or "").strip().splitlines() if l.strip()]
     msg = {
         "no_repository": "there's no repository in this storage yet",
@@ -165,21 +178,28 @@ def storages():
         r="$( set -a; source "$RESTIC_CONF/env" >/dev/null 2>&1; printf %s "${RESTIC_REPOSITORY:-}" )"
         h="$( set -a; source "$RESTIC_CONF/env" >/dev/null 2>&1; printf %s "${RESTIC_HOST:-main}" )"
         printf '%s\0' old-style legacy "$r" "old-style credentials" "$h" \
-          "$([[ -z $cur ]] && echo yes || echo no)" "$([[ $targets == *" $LEGACY "* ]] && echo yes || echo no)" file
+          "$([[ -z $cur ]] && echo yes || echo no)" "$([[ $targets == *" $LEGACY "* ]] && echo yes || echo no)" file \
+          "file file" "" "" ""
       fi
       while read -r n; do
         read_storage "$n"
         printf '%s\0' "$n" "$ST_KIND" "$(storage_repository)" "$(storage_label)" "$ST_BACKUP_NAME" \
-          "$([[ $n == "$cur" ]] && echo yes || echo no)" "$([[ $ST_BACKUP_HERE != no ]] && echo yes || echo no)" "$ST_SECRETS"
+          "$([[ $n == "$cur" ]] && echo yes || echo no)" "$([[ $ST_BACKUP_HERE != no ]] && echo yes || echo no)" "$ST_SECRETS" \
+          "$(secret_sources)" "$ST_PASSWORD_COMMAND" "$ST_KEYS_COMMAND" "$ST_AWS_PROFILE"
       done < <(storage_names)
     ''')
     f = out.split("\0")[:-1]
     res = []
-    for i in range(0, len(f), 8):
-        n, kind, repo, label, bname, cur, here, sec = f[i:i + 8]
-        res.append({"name": n, "type": kind, "label": label, "repository": mask(repo),
-                    "backup_name": bname, "current": cur == "yes", "backup_here": here == "yes",
-                    "secrets": "keyring" if sec == "keyring" else "file"})
+    for i in range(0, len(f), 12):
+        n, kind, repo, label, bname, cur, here, sec, sources, pw_cmd, keys_cmd, profile = f[i:i + 12]
+        item = {"name": n, "type": kind, "label": label, "repository": mask(repo),
+                "backup_name": bname, "current": cur == "yes", "backup_here": here == "yes",
+                "secrets": "keyring" if sec == "keyring" else "file",
+                "secret_sources": dict(zip(("password", "keys"), sources.split()))}
+        for key, value in (("password_command", pw_cmd), ("keys_command", keys_cmd), ("aws_profile", profile)):
+            if value:
+                item[key] = value
+        res.append(item)
     return res
 
 
@@ -296,6 +316,8 @@ def cmd_status(a):
                   f"Last backup  {lb['time'][:16].replace('T', ' ') + ' · ' + human_size(lb['size']) if lb else 'never'}"]
     else:
         lines.append(f"Problem      {data['repository_error']['message']}")
+        if data["repository_error"]["hint"]:
+            lines.append(f"Fix          {data['repository_error']['hint']}")
     t = data["schedule"]
     lines += [f"Keep         {s['keep']} ({s['keep_plain']})",
               f"Schedule     {'on: backup ' + s['backup_schedule'] + ', clean-up ' + s['prune_schedule'] if t['on'] else 'off'}"]
@@ -657,7 +679,8 @@ def cmd_storage_list(a):
 
 def storage_check(name):
     r = script("storage.sh", "check", name, capture=True)
-    return {0: "connected", 10: "no_repository", 12: "wrong_password"}.get(r.returncode, "unreachable"), r
+    return {0: "connected", 10: "no_repository", 12: "wrong_password",
+            13: "credentials_unavailable"}.get(r.returncode, "unreachable"), r
 
 
 def cmd_storage_add(a):
@@ -668,7 +691,8 @@ def cmd_storage_add(a):
             raise Fail("usage", "--password-stdin got an empty password")
         env["AMPM_PASSWORD"] = pw
     args = ["add", a.name, "--type", a.type]
-    for opt in ["account", "bucket", "endpoint", "region", "path", "repository", "backup_name", "backup_here"]:
+    for opt in ["account", "bucket", "endpoint", "region", "path", "repository", "backup_name", "backup_here",
+                "password_command", "keys_command", "aws_profile"]:
         v = getattr(a, opt)
         if v:
             args += ["--" + opt.replace("_", "-"), v]
@@ -692,6 +716,10 @@ def cmd_storage_add(a):
     if state == "no_repository":
         raise Fail("no_repository", f"saved '{a.name}', but there's no repository in it yet",
                    f"create one: ampm storage init {a.name} (or add with --init)", **data)
+    if state == "credentials_unavailable":
+        f = lib_failure(cr.stdout + "\n" + cr.stderr, 13)
+        raise Fail("credentials_unavailable", f"saved '{a.name}', but couldn't get its password or keys",
+                   f.hint or f.message, **data)
     if state == "wrong_password":
         raise Fail("wrong_password", f"saved '{a.name}', but the password doesn't open its repository",
                    f"ampm storage remove {a.name} --yes, then add it again with the right password", **data)
@@ -710,6 +738,8 @@ def cmd_storage_simple(a):
                 "failed", f"couldn't reach '{a.name}'", r.stdout.strip()[-300:] or None)
             if r.returncode == 1 and "no storage called" in (r.stderr or ""):
                 f = lib_failure(r.stderr)
+            if r.returncode == 13:
+                f = lib_failure(r.stdout, 13)
             raise f
         return {"storage": a.name, "connection": state}, f"✓ Connected to '{a.name}'."
     r = script("storage.sh", *args, capture=True)
@@ -1007,7 +1037,9 @@ def cmd_commands(a):
                    "failure": {"ok": False, "error": {"code": "one of exit_codes", "message": "...", "hint": "..."}}},
         "exit_codes": EXIT,
         "settings": CONFIG_KEYS,
-        "secrets": "never on the command line: AMPM_PASSWORD (or --password-stdin), AMPM_ACCESS_KEY_ID, AMPM_SECRET_ACCESS_KEY",
+        "secrets": "never on the command line: AMPM_PASSWORD (or --password-stdin), AMPM_ACCESS_KEY_ID, "
+                   "AMPM_SECRET_ACCESS_KEY; or not saved at all: storage add --password-command, "
+                   "--aws-profile (SSO included), --keys-command fetch them each time",
         "commands": cmds,
     }
     width = max(len(c["command"]) for c in cmds)
@@ -1093,6 +1125,13 @@ def build_parser():
     c.add_argument("--backup-name", help="name snapshots are filed under (default main)")
     c.add_argument("--backup-here", choices=["on", "off"], help="back up to it by default")
     c.add_argument("--password-stdin", action="store_true", help="read the repository password from stdin (else AMPM_PASSWORD)")
+    c.add_argument("--password-command", metavar="CMD",
+                   help="don't save the password: run CMD each time, e.g. 'op read op://Private/ampm/password'")
+    c.add_argument("--aws-profile", metavar="NAME",
+                   help="r2/s3: don't save keys, get them from this AWS CLI profile each time (SSO included)")
+    c.add_argument("--keys-command", metavar="CMD",
+                   help="r2/s3: don't save keys, run CMD each time; it prints credential_process JSON "
+                        "or AWS_ACCESS_KEY_ID=... and AWS_SECRET_ACCESS_KEY=... lines")
     c.add_argument("--init", action="store_true", help="create the repository if there isn't one yet")
     c.add_argument("--no-check", action="store_true", help="don't connect to it after saving")
     for name, desc in [("use", "Make a storage the current one (for browsing and restoring)"),

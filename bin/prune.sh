@@ -12,7 +12,7 @@ source "$(dirname "$0")/lib.sh"
 help_if_asked "$@"
 load_settings
 for_each_target "$@"       # several storages marked "back up here": once for each
-load_env
+AMPM_NOTIFY_FAILURE="Clean-up FAILED" load_env
 [[ -n "$AMPM_STORAGE_NAME" || -n "${AMPM_STORAGE:-}" ]] && echo "→ Cleaning up $(loaded_label)"
 
 policy=()

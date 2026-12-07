@@ -139,14 +139,27 @@ check_timers() {
   fi
 }
 
+# The variables load_env sets, as global declarations for eval.
+env_snapshot() {
+  local v
+  for v in $(compgen -e | grep -E '^(RESTIC|AWS)_') AMPM_STORAGE_NAME; do
+    declare -p "$v" 2>/dev/null
+  done | sed -E 's/^declare -- /declare -g /; s/^declare -([a-zA-Z]+)/declare -g\1/'
+}
+
 env_error=""
 load() {
   configured=no; is_configured && configured=yes
   env_error=""
   load_settings
   if [[ $configured == yes ]]; then
-    if (load_env) >/dev/null 2>"$tmp/env_err"; then
-      load_env
+    # load_env exits on failure, so it runs in a subshell; its variables come back
+    # through memory (never a file), and vault or AWS commands run only once.
+    local loaded
+    if loaded="$(load_env >/dev/null 2>"$tmp/env_err" && env_snapshot)"; then
+      unset RESTIC_PASSWORD RESTIC_PASSWORD_FILE RESTIC_PASSWORD_COMMAND AWS_ACCESS_KEY_ID \
+        AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+      eval "$loaded"
       repo_text="${AMPM_STORAGE_NAME:+$AMPM_STORAGE_NAME · }$(repo_label)"
       fetch_status
     else
@@ -963,6 +976,11 @@ KIND_KEYS=(r2 s3 local other)
 KIND_LABELS=("Cloudflare R2" "S3-compatible" "Folder" "Other restic repository")
 
 kind_label() { local i; for i in "${!KIND_KEYS[@]}"; do [[ ${KIND_KEYS[i]} == "$1" ]] && echo "${KIND_LABELS[i]}"; done; }
+# Choice rows other than the type: where the password and the S3 keys come from.
+declare -A CHOICES=([pw_source]="saved command" [keys_source]="saved aws_profile command")
+declare -A CHOICE_LABEL=([saved]="Saved by AMPM" [command]="A command (password manager, vault)"
+                         [aws_profile]="An AWS profile (SSO included)")
+choice_label() { if [[ $1 == kind ]]; then kind_label "${FV[kind]}"; else echo "${CHOICE_LABEL[${FV[$1]}]}"; fi; }
 
 form_open() { # form_open NAME ("" = new)
   form_name="$1" fsel=0 fedit=0 flash=""
@@ -971,14 +989,18 @@ form_open() { # form_open NAME ("" = new)
     read_storage "$1"
     FV=([name]="$1" [kind]="$ST_KIND" [account]="$ST_ACCOUNT" [bucket]="$ST_BUCKET"
         [endpoint]="$ST_ENDPOINT" [region]="$ST_REGION" [path]="$ST_PATH" [repository]="$ST_REPOSITORY"
-        [backup_name]="$ST_BACKUP_NAME" [backup_here]="$ST_BACKUP_HERE" [secrets]="$ST_SECRETS")
+        [backup_name]="$ST_BACKUP_NAME" [backup_here]="$ST_BACKUP_HERE" [secrets]="$ST_SECRETS"
+        [password_command]="$ST_PASSWORD_COMMAND" [keys_command]="$ST_KEYS_COMMAND" [aws_profile]="$ST_AWS_PROFILE"
+        [pw_source]="$([[ -n $ST_PASSWORD_COMMAND ]] && echo command || echo saved)"
+        [keys_source]="$(if [[ -n $ST_AWS_PROFILE ]]; then echo aws_profile; elif [[ -n $ST_KEYS_COMMAND ]]; then echo command; else echo saved; fi)")
     local f
     for f in password aws_key_id aws_secret; do
       python3 "$BIN/secret" get "$ST_SECRETS" "$1" "$f" >/dev/null 2>&1 && FSAVED[$f]=1
     done
   else
     local here=yes; [[ -n "$(backup_targets)" ]] && here=no
-    FV=([name]="" [kind]=r2 [region]=auto [backup_name]="${RESTIC_HOST:-main}" [backup_here]="$here")
+    FV=([name]="" [kind]=r2 [region]=auto [backup_name]="${RESTIC_HOST:-main}" [backup_here]="$here"
+        [pw_source]=saved [keys_source]=saved)
   fi
   form_orig_backup="${FV[backup_name]}"
   mode=sform
@@ -998,9 +1020,16 @@ form_build() {
     *)     row repository "Repository" text ;;
   esac
   if [[ ${FV[kind]} == r2 || ${FV[kind]} == s3 ]]; then
-    row aws_key_id "Access key ID" secret; row aws_secret "Secret access key" secret
+    row keys_source "Access keys from" choice
+    case "${FV[keys_source]}" in
+      aws_profile) row aws_profile "AWS profile" text ;;
+      command)     row keys_command "Keys command" text ;;
+      *)           row aws_key_id "Access key ID" secret; row aws_secret "Secret access key" secret ;;
+    esac
   fi
-  row password "Repository password" secret
+  row pw_source "Password from" choice
+  if [[ ${FV[pw_source]} == command ]]; then row password_command "Password command" text
+  else row password "Repository password" secret; fi
   row backup_name "Backup name" text
   row backup_here "Back up here" bool
   row "" "" gap
@@ -1032,6 +1061,11 @@ form_help() {
     repository)  echo "Any restic repository, e.g. sftp:me@nas:/srv/ampm or rest:https://host:8000/ampm." ;;
     aws_key_id)  echo "The API token's Access Key ID. Saved in your $(form_backend_label), never in a file AMPM backs up." ;;
     aws_secret)  echo "The API token's Secret Access Key. Saved in your $(form_backend_label), never in a file AMPM backs up." ;;
+    keys_source) echo "Saved by AMPM: type the keys once, kept in your $(form_backend_label). An AWS profile: fetched from the AWS CLI each time (SSO included; scheduled backups fail while you're signed out). A command: fetched from a password manager or vault each time." ;;
+    aws_profile) echo "A profile from ~/.aws/config. AMPM runs 'aws configure export-credentials' for it. For SSO profiles, sign in with 'aws sso login --profile NAME' first." ;;
+    keys_command) echo "Prints the keys: credential_process JSON, or AWS_ACCESS_KEY_ID=... and AWS_SECRET_ACCESS_KEY=... lines (AWS_SESSION_TOKEN too, if any). Runs each time AMPM connects." ;;
+    pw_source)   echo "Saved by AMPM: type it once, kept in your $(form_backend_label). A command: fetched from your password manager or vault each time, never saved by AMPM." ;;
+    password_command) echo "Prints the repository password, e.g. op read op://Private/ampm/password, pass show ampm, or aws secretsmanager get-secret-value --secret-id ampm --query SecretString --output text." ;;
     password)    echo "Encrypts everything in this storage. Use the same one on every machine that shares it, and keep it in a password manager: without it, the backups can't be read." ;;
     backup_name) echo "Snapshots are grouped under this name. Keep it when rebuilding a machine to continue its history; change it to start a new backup set. Snapshots under the old name are kept." ;;
     backup_here) echo "On: this storage is ticked by default when you back up, and scheduled backups and clean-ups include it. Off: you can still pick it for a single backup, or browse and restore from it." ;;
@@ -1050,7 +1084,7 @@ form_backend_label() {
 form_value() { # display value for row $1
   local k="${FKEY[$1]}"
   case "${FTYPE[$1]}" in
-    choice) kind_label "${FV[kind]}" ;;
+    choice) choice_label "$k" ;;
     bool)   [[ "${FV[$k]}" == no ]] && echo off || echo on ;;
     secret)
       if [[ -n "${FV[$k]:-}" ]]; then local d; printf -v d '%*s' "${#FV[$k]}" ''; echo "${d// /•}"
@@ -1065,9 +1099,11 @@ form_adjust() {
   local k="${FKEY[fsel]}"
   case "${FTYPE[fsel]}" in
     choice)
-      local i cur=0 n=${#KIND_KEYS[@]}
-      for i in "${!KIND_KEYS[@]}"; do [[ ${KIND_KEYS[i]} == "${FV[kind]}" ]] && cur=$i; done
-      FV[kind]="${KIND_KEYS[(cur + $1 + n) % n]}"
+      local -a opts=("${KIND_KEYS[@]}")
+      [[ $k == kind ]] || read -ra opts <<<"${CHOICES[$k]}"
+      local i cur=0 n=${#opts[@]}
+      for i in "${!opts[@]}"; do [[ ${opts[i]} == "${FV[$k]}" ]] && cur=$i; done
+      FV[$k]="${opts[(cur + $1 + n) % n]}"
       form_build ;;
     bool) [[ "${FV[$k]}" == no ]] && FV[$k]=yes || FV[$k]=no ;;
   esac
@@ -1103,6 +1139,8 @@ form_set() { # store a typed value
     backup_name)
       [[ "$v" =~ ^[A-Za-z0-9._-]{1,40}$ ]] || { say "Use letters, digits, . - and _ (up to 40 characters)" "$RED"; return 1; } ;;
     password|aws_key_id|aws_secret) [[ -n "$v" ]] || return 0 ;;
+    aws_profile)
+      [[ "$v" =~ ^[A-Za-z0-9._@+-]*$ ]] || { say "That isn't an AWS profile name" "$RED"; return 1; } ;;
     *) v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}" ;;
   esac
   FV[$k]="$v"
@@ -1116,16 +1154,34 @@ form_save() {
   ST_ENDPOINT="${FV[endpoint]:-}" ST_REGION="${FV[region]:-auto}" ST_PATH="${FV[path]:-}"
   ST_REPOSITORY="${FV[repository]:-}" ST_BACKUP_NAME="${FV[backup_name]}" ST_BACKUP_HERE="${FV[backup_here]}"
   [[ -n "$missing" ]] || storage_complete || missing="the $(kind_label "$ST_KIND") details"
-  [[ -n "$missing" || -n "${FV[password]:-}" || -n "${FSAVED[password]:-}" ]] || missing="a repository password"
-  if [[ -z "$missing" && ($ST_KIND == r2 || $ST_KIND == s3) ]]; then
-    [[ -n "${FV[aws_key_id]:-}${FSAVED[aws_key_id]:-}" && -n "${FV[aws_secret]:-}${FSAVED[aws_secret]:-}" ]] \
-      || missing="the access key ID and secret"
+  local s3=""; [[ $ST_KIND == r2 || $ST_KIND == s3 ]] && s3=yes
+  ST_PASSWORD_COMMAND="" ST_KEYS_COMMAND="" ST_AWS_PROFILE=""
+  if [[ ${FV[pw_source]} == command ]]; then
+    ST_PASSWORD_COMMAND="${FV[password_command]:-}"
+    [[ -n "$missing" || -n "$ST_PASSWORD_COMMAND" ]] || missing="a password command"
+  else
+    [[ -n "$missing" || -n "${FV[password]:-}" || -n "${FSAVED[password]:-}" ]] || missing="a repository password"
+  fi
+  if [[ -z "$missing" && -n $s3 ]]; then
+    case "${FV[keys_source]}" in
+      aws_profile) ST_AWS_PROFILE="${FV[aws_profile]:-}"; [[ -n "$ST_AWS_PROFILE" ]] || missing="an AWS profile" ;;
+      command)     ST_KEYS_COMMAND="${FV[keys_command]:-}"; [[ -n "$ST_KEYS_COMMAND" ]] || missing="a keys command" ;;
+      *) [[ -n "${FV[aws_key_id]:-}${FSAVED[aws_key_id]:-}" && -n "${FV[aws_secret]:-}${FSAVED[aws_secret]:-}" ]] \
+           || missing="the access key ID and secret" ;;
+    esac
   fi
   [[ -z "$missing" ]] || { say "Add $missing first" "$RED"; return; }
 
   form_backend_label >/dev/null
   ST_SECRETS="${FV[secrets]}"
   local f
+  # Secrets that now come from a command or profile aren't kept saved.
+  [[ -n "$ST_PASSWORD_COMMAND" ]] && { FV[password]=""; python3 "$BIN/secret" delete "$ST_SECRETS" "$ST_NAME" password 2>/dev/null; }
+  if [[ -n "$ST_AWS_PROFILE$ST_KEYS_COMMAND" || -z $s3 ]]; then
+    FV[aws_key_id]="" FV[aws_secret]=""
+    python3 "$BIN/secret" delete "$ST_SECRETS" "$ST_NAME" aws_key_id 2>/dev/null
+    python3 "$BIN/secret" delete "$ST_SECRETS" "$ST_NAME" aws_secret 2>/dev/null
+  fi
   for f in password aws_key_id aws_secret; do
     if [[ -n "${FV[$f]:-}" ]]; then
       printf '%s' "${FV[$f]}" | python3 "$BIN/secret" set "$ST_SECRETS" "$ST_NAME" "$f" 2>"$tmp/secret_err" \

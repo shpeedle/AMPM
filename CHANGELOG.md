@@ -4,6 +4,16 @@ All notable changes to AMPM. The format follows [Keep a Changelog](https://keepa
 
 ## [Unreleased]
 
+### Added
+
+- Keep secrets in your own vault instead of AMPM's keyring. Each storage can get its repository password from a command (`--password-command`, or "Password from" in Storage), such as `op read`, `pass show`, `vault kv get` or `aws secretsmanager get-secret-value`. It can also get its S3 keys from an AWS CLI profile, SSO included (`--aws-profile`), or from a command (`--keys-command`). Nothing is saved; the commands run each time AMPM connects.
+- New exit code 13, `credentials_unavailable`, when that command fails, such as a locked vault or an expired SSO login. The error comes with a hint on what to run, and scheduled backups and clean-ups show a desktop notification.
+- `storage list --json` shows where each storage's secrets come from (`secret_sources`).
+
+### Fixed
+
+- The dashboard reads a storage's secrets once when it loads, not twice.
+
 ## [0.1.0] - 2026-12-05
 
 The first release.
