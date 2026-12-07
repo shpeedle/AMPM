@@ -182,6 +182,17 @@ AMPM_STORAGE=usb bin/rs snapshots   # use a storage for one command
 - Browsing, restoring and deleting use the **current** storage.
 - **Backup names.** Each storage files its snapshots under a backup name (default `main`) rather than the hostname, so a rebuilt machine that reuses `main` continues the same history. Change it to start a new backup set: the old snapshots stay, and `AMPM_BACKUP_NAME=main bin/restore.sh` (or a snapshot ID) still restores them. If two machines back up to the same storage at the same time, give each its own name (e.g. `laptop`).
 - **Secrets** (the repository password and access keys) go into your system keyring (GNOME Keyring, KWallet or any Secret Service). They're only loaded into memory while a command runs. Without a keyring, they go to `~/.config/restic/storage/<name>.secrets`, readable only by you. Scheduled backups need the keyring unlocked, which it is while you're logged in.
+- **Or keep secrets in your own vault.** A storage can fetch them each time instead of saving them: the password from a command, and S3 keys from an AWS CLI profile (SSO included) or a command. Pick "Password from" and "Access keys from" in **Storage**, or:
+
+  ```bash
+  ampm storage add s3 --type s3 --endpoint https://s3.us-east-1.amazonaws.com --bucket my-backups --region us-east-1 \
+    --aws-profile work \
+    --password-command 'aws secretsmanager get-secret-value --secret-id ampm/s3 --query SecretString --output text'
+  ```
+
+  Any command that prints the password works: `op read op://Private/ampm/password`, `pass show ampm`, `vault kv get -field=password secret/ampm`, `bw get password ampm`. A keys command prints AWS `credential_process` JSON, or `AWS_ACCESS_KEY_ID=…` / `AWS_SECRET_ACCESS_KEY=…` (and `AWS_SESSION_TOKEN=…`) lines. Only the commands and profile name are kept in `~/.config/ampm/storage/`, so put no secrets in them.
+
+  **This needs someone to be there.** An SSO login expires (often after 8–12 hours), and a password manager may lock. When a scheduled backup can't get its secrets, it stops, shows a desktop notification, and `ampm status` says what to run (like `aws sso login --profile work`). If you want backups to run reliably without you, use a key that can only reach the backup bucket, kept somewhere that's readable without you, like the system keyring. Also, restic doesn't refresh keys while it runs, so a first large upload can outlast a short session. If it stops, sign in again and run the backup again: it picks up where it left off.
 - **Upgrading from an older AMPM?** Your `~/.config/restic/env` keeps working. To move it into the keyring and delete the plain-text files, pick it in **Storage** or run `bin/storage.sh migrate`.
 
 ## Check that your backups work
@@ -204,7 +215,7 @@ If you keep only 1 snapshot, a file you delete by mistake is gone after the next
 
 | Path | Contents | Backed up? |
 |---|---|---|
-| System keyring | Each storage's repository password and access keys | **No.** Keep these in your password manager. |
+| System keyring | Each storage's repository password and access keys (unless they come from a command or AWS profile) | **No.** Keep these in your password manager. |
 | `~/.config/restic/` | Secrets when there's no keyring, and old-style credentials (mode 600) | **No** |
 | `~/.config/ampm/storage/` | Your storages: where each one is and its backup name (no secrets) | Yes |
 | `~/.config/ampm/` | Your settings and include/exclude lists | Yes |

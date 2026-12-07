@@ -6,6 +6,10 @@
 set -uo pipefail
 repo_dir="$(cd "$(dirname "$0")/.." && pwd)"
 AMPM="${AMPM:-$repo_dir/bin/ampm}"   # or another build, like the Nix package
+# The scripts behind $AMPM: next to it, or where a wrapper (like Nix's) execs them.
+bin_dir="$(dirname "$(readlink -f "$AMPM")")"
+[[ -f "$bin_dir/lib.sh" ]] || bin_dir="$(dirname "$(sed -n 's/^exec "\([^"]*\)".*/\1/p' "$AMPM")")"
+[[ -f "$bin_dir/lib.sh" ]] || { echo "can't find lib.sh for $AMPM" >&2; exit 1; }
 work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
 fail() { echo "FAIL: $*" >&2; [[ -n "${out:-}" ]] && echo "--- last output ---" >&2 && echo "$out" >&2; exit 1; }
 
@@ -109,6 +113,60 @@ ampm storage remove bad --yes;                      expect 0
 ampm bogus;                                         expect 2
 ampm commands;                                      expect 0
 [[ "$(field 'len(d["commands"])')" -ge 20 ]]        || fail "commands should describe every command"
+
+# Secrets fetched each time instead of saved: a password command, and S3 keys from a
+# command or an AWS profile. The fake `aws` acts like an SSO login, valid or expired.
+mkdir -p "$work/bin"
+printf '#!%s\n' "$(command -v bash)" > "$work/bin/aws"   # no /usr/bin/env in the Nix sandbox
+cat >> "$work/bin/aws" <<'EOF'
+[[ "$*" == "configure export-credentials --format process --profile work" ]] || { echo "unexpected: $*" >&2; exit 2; }
+if [[ -n "${FAKE_SSO_EXPIRED:-}" ]]; then
+  echo "Error when retrieving token from sso: Token has expired and refresh failed" >&2; exit 255
+fi
+echo '{"Version": 1, "AccessKeyId": "ASIAFAKE", "SecretAccessKey": "fake secret", "SessionToken": "tok"}'
+EOF
+chmod +x "$work/bin/aws"
+export PATH="$work/bin:$PATH"
+printf 'pw\n' > "$work/vault"
+ampm storage add vault --type local --path "$work/repo" --password-command "cat '$work/vault'" --backup-here off
+expect 0
+[[ "$(field 'd["connection"]')" == connected ]]     || fail "a password command should open the repository"
+[[ "$(field 'd["storage"]["secret_sources"]["password"]')" == command ]] || fail "the password should come from the command"
+python3 "$bin_dir/secret" get file vault password >/dev/null && fail "a password command's password must not be saved"
+ampm --storage vault snapshots;                     expect 0
+mv "$work/vault" "$work/vault.locked"
+ampm --storage vault snapshots;                     expect 13
+[[ "$(field 'd["error"]["code"]')" == credentials_unavailable ]] || fail "a failing password command should be credentials_unavailable"
+ampm storage check vault;                           expect 13
+ampm storage remove vault --yes;                    expect 0
+
+ampm storage add sso --type s3 --endpoint https://s3.example.invalid --bucket b --region us-east-1 \
+  --password-command "echo pw" --aws-profile work --backup-here off --no-check
+expect 0
+[[ "$(field 'd["storage"]["secret_sources"]')" == "{'password': 'command', 'keys': 'aws_profile'}" ]] \
+  || fail "the keys should come from the AWS profile"
+# shellcheck disable=SC2016
+keys="$(AMPM_STORAGE=sso bash -c 'source "$1/lib.sh" || exit 1; load_env; echo "$AWS_ACCESS_KEY_ID|$AWS_SECRET_ACCESS_KEY|$AWS_SESSION_TOKEN"' _ "$bin_dir")"
+[[ "$keys" == "ASIAFAKE|fake secret|tok" ]]         || fail "keys from the AWS profile should reach restic, got '$keys'"
+FAKE_SSO_EXPIRED=1 ampm --storage sso status;       expect 0
+[[ "$(field 'd["repository_error"]["code"]')" == credentials_unavailable ]] || fail "an expired SSO login should be credentials_unavailable"
+[[ "$(field 'd["repository_error"]["hint"]')" == *"aws sso login --profile work"* ]] || fail "an expired SSO login should say how to sign in"
+FAKE_SSO_EXPIRED=1 ampm --storage sso snapshots;    expect 13
+ampm storage remove sso --yes;                      expect 0
+
+ampm storage add keys --type r2 --account acct --bucket b --password-command "echo pw" \
+  --keys-command "printf 'export AWS_ACCESS_KEY_ID=K1\nAWS_SECRET_ACCESS_KEY=\"s 1\"\n'" --backup-here off --no-check
+expect 0
+# shellcheck disable=SC2016
+keys="$(AMPM_STORAGE=keys bash -c 'source "$1/lib.sh" || exit 1; load_env; echo "$AWS_ACCESS_KEY_ID|$AWS_SECRET_ACCESS_KEY|${AWS_SESSION_TOKEN:-}"' _ "$bin_dir")"
+[[ "$keys" == "K1|s 1|" ]]                          || fail "keys from a keys command should reach restic, got '$keys'"
+ampm storage remove keys --yes;                     expect 0
+AMPM_PASSWORD=pw ampm storage add both --type local --path "$work/repo" --password-command "echo pw"
+expect 1
+[[ "$(field 'd["error"]["message"]')" == *"not both"* ]] || fail "a password and a password command together should be refused"
+ampm storage add nokeys --type s3 --endpoint e --bucket b --password-command "echo pw" --no-check
+expect 1
+[[ "$(field 'd["error"]["message"]')" == *"--aws-profile"* ]] || fail "an s3 storage without keys should suggest --aws-profile"
 
 # Without --json, the same commands print text, and AMPM_JSON=1 turns JSON on.
 "$AMPM" status | grep -q '^Snapshots'  || fail "status should print text"

@@ -76,4 +76,38 @@ wait_for "▌ Settings "
 key Enter
 wait_for "Keep snapshots for +custom"
 
+# Storage form: an S3 storage whose keys come from an AWS profile and whose password
+# comes from a command saves no secrets, only the profile and command.
+key Escape
+wait_for "▌ Settings "
+key Up
+wait_for "▌ Storage "
+key Enter
+wait_for "Add storage"
+for ((i = 0; i < 10; i++)); do screen | grep -qE '▌ +\+ Add storage' && break; key Down; done
+key Enter
+wait_for "▌ Name"
+key Enter; key -l s3sso; key Enter
+key Down; key Right                                    # Type: Cloudflare R2 → S3-compatible
+wait_for "Type +‹ S3-compatible ›"
+key Down; key Enter; key -l https://s3.us-east-1.amazonaws.com; key Enter
+key Down; key Enter; key -l bucket; key Enter
+key Down; key Enter; key BSpace; key BSpace; key BSpace; key BSpace; key -l us-east-1; key Enter
+key Down; key Right                                    # Access keys from: AWS profile
+wait_for "Access keys from +‹ An AWS profile"
+wait_for "AWS profile +not set|AWS profile *$"
+key Down; key Enter; key -l work; key Enter
+key Down; key Right                                    # Password from: a command
+wait_for "Password from +‹ A command"
+key Down; key Enter; key -l "echo pw"; key Enter
+wait_for "Password command +echo pw"
+for ((i = 0; i < 10; i++)); do screen | grep -qE '▌ +Save and connect' && break; key Down; done
+key Enter
+sleep 1
+conf_file="$home/.config/ampm/storage/s3sso.conf"
+[[ -f "$conf_file" ]] || fail "the storage wasn't saved"
+grep -qx "ST_AWS_PROFILE=work" "$conf_file" || fail "the AWS profile wasn't saved: $(cat "$conf_file")"
+grep -qxF 'ST_PASSWORD_COMMAND=echo\ pw' "$conf_file" || fail "the password command wasn't saved: $(cat "$conf_file")"
+[[ ! -s "$conf/storage/s3sso.secrets" ]] || fail "no secrets should be saved: $(cat "$conf/storage/s3sso.secrets")"
+
 echo "dashboard test passed"

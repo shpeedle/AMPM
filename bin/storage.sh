@@ -9,11 +9,17 @@
 #       local: --path DIR              other: --repository REPO
 #       any: --backup-name N (default main), --backup-here on|off
 #       Secrets come from the environment, never the command line: AMPM_PASSWORD, and for
-#       r2/s3 AMPM_ACCESS_KEY_ID and AMPM_SECRET_ACCESS_KEY.
+#       r2/s3 AMPM_ACCESS_KEY_ID and AMPM_SECRET_ACCESS_KEY. Or don't save them, and fetch
+#       them each time from a password manager, a vault or AWS:
+#         --password-command CMD   prints the repository password (e.g. op read op://...)
+#         --aws-profile NAME       S3 keys from an AWS CLI profile, SSO included
+#         --keys-command CMD       prints S3 keys: credential_process JSON, or
+#                                  AWS_ACCESS_KEY_ID=... / AWS_SECRET_ACCESS_KEY=... lines
 #   bin/storage.sh use NAME           make NAME the current storage (for browsing and restoring)
 #   bin/storage.sh here NAME on|off   whether backups go to NAME by default ("back up here")
 #   bin/storage.sh check NAME         connect to NAME; exit 10 if its repository doesn't exist yet,
-#                                     12 if the password is wrong
+#                                     12 if the password is wrong, 13 if its password or keys
+#                                     command failed (a locked vault, an expired AWS login)
 #   bin/storage.sh init NAME          create the repository for NAME
 #   bin/storage.sh remove NAME        forget NAME and its secrets (the backups in it are kept)
 #   bin/storage.sh migrate [NAME]     move old-style credentials (~/.config/restic/env) into a
@@ -98,8 +104,23 @@ cmd_add() {
   ST_KIND=$kind
   storage_complete || die "some details were missing, nothing was saved"
   if [[ $kind == r2 || $kind == s3 ]]; then
-    read -rp "  Access Key ID: " key
-    read -rsp "  Secret Access Key: " secret; echo
+    echo
+    echo "Access keys:"
+    echo "  1) Type them (saved in your keyring)"
+    echo "  2) From an AWS CLI profile (SSO included; fetched each time)"
+    echo "  3) From a command, like a password manager (fetched each time)"
+    read -rp "Choice [1]: " choice
+    case "${choice:-1}" in
+      1) read -rp "  Access Key ID: " key
+         read -rsp "  Secret Access Key: " secret; echo ;;
+      2) read -rp "  AWS profile: " ST_AWS_PROFILE
+         [[ -n "$ST_AWS_PROFILE" ]] || die "no profile given, nothing was saved" ;;
+      3) echo "  It should print credential_process JSON, or AWS_ACCESS_KEY_ID=... and"
+         echo "  AWS_SECRET_ACCESS_KEY=... lines."
+         read -rp "  Command: " ST_KEYS_COMMAND
+         [[ -n "$ST_KEYS_COMMAND" ]] || die "no command given, nothing was saved" ;;
+      *) die "pick 1, 2 or 3" ;;
+    esac
   fi
   [[ -f "$STORAGE_DIR/$default_name.conf" ]] && default_name=""
   echo
@@ -116,20 +137,29 @@ cmd_add() {
   echo
   echo "Repository password. Use the same one on every machine that shares this storage."
   echo "Store it in a password manager: if you lose it, the backup can't be recovered."
-  while true; do
-    read -rsp "  Password: " pw; echo
-    read -rsp "  Again:    " pw2; echo
-    [[ -n "$pw" && "$pw" == "$pw2" ]] && break
-    echo "  Passwords were empty or didn't match, try again."
-  done
+  echo "  1) Type it (saved in your keyring)"
+  echo "  2) Get it from a command each time, like: op read op://Private/ampm/password"
+  read -rp "Choice [1]: " choice
+  case "${choice:-1}" in
+    1) while true; do
+         read -rsp "  Password: " pw; echo
+         read -rsp "  Again:    " pw2; echo
+         [[ -n "$pw" && "$pw" == "$pw2" ]] && break
+         echo "  Passwords were empty or didn't match, try again."
+       done ;;
+    2) pw=""
+       read -rp "  Command: " ST_PASSWORD_COMMAND
+       [[ -n "$ST_PASSWORD_COMMAND" ]] || die "no command given, nothing was saved" ;;
+    *) die "pick 1 or 2" ;;
+  esac
 
   ST_NAME="$name" ST_SECRETS="$("${SECRET[@]}" probe)" ST_BACKUP_HERE="$(default_backup_here)"
   save_secrets "$name" "$ST_SECRETS" "$pw" "$key" "$secret" || die "couldn't save the secrets"
   write_storage
   if [[ $ST_SECRETS == keyring ]]; then
-    echo "Saved storage '$name'. Its password and keys are in your system keyring."
+    echo "Saved storage '$name'. Anything you typed is in your system keyring."
   else
-    echo "Saved storage '$name'. No system keyring found, so its password and keys are in"
+    echo "Saved storage '$name'. No system keyring found, so anything you typed is in"
     echo "$RESTIC_CONF/storage/$name.secrets (readable only by you)."
   fi
   if [[ $ST_BACKUP_HERE == no ]]; then
@@ -157,6 +187,10 @@ cmd_add_flags() {
       --repository)  ST_REPOSITORY="$2" ;;
       --backup-name) ST_BACKUP_NAME="$2" ;;
       --backup-here) [[ $2 == on || $2 == off ]] || die "--backup-here is on or off"; here="$2" ;;
+      --password-command) ST_PASSWORD_COMMAND="$2" ;;
+      --keys-command)     ST_KEYS_COMMAND="$2" ;;
+      --aws-profile)      [[ "$2" =~ ^[A-Za-z0-9._@+-]+$ ]] || die "'$2' isn't a valid AWS profile name"
+                          ST_AWS_PROFILE="$2" ;;
       *) die "unknown option '$1' (see bin/storage.sh --help)" ;;
     esac
     shift 2
@@ -172,15 +206,27 @@ cmd_add_flags() {
     local) die "local needs --path" ;;
     *)     die "other needs --repository" ;;
   esac
-  [[ -n "${AMPM_PASSWORD:-}" ]] || die "set the repository password in AMPM_PASSWORD"
-  local key="" secret=""
-  if [[ $ST_KIND == r2 || $ST_KIND == s3 ]]; then
+  local pw="" key="" secret=""
+  if [[ -n "$ST_PASSWORD_COMMAND" ]]; then
+    [[ -z "${AMPM_PASSWORD:-}" ]] || die "give either AMPM_PASSWORD or --password-command, not both"
+  else
+    pw="${AMPM_PASSWORD:-}"
+    [[ -n "$pw" ]] || die "set the repository password in AMPM_PASSWORD (or use --password-command)"
+  fi
+  [[ -n "$ST_AWS_PROFILE" && -n "$ST_KEYS_COMMAND" ]] && die "give either --aws-profile or --keys-command, not both"
+  if [[ -n "$ST_AWS_PROFILE$ST_KEYS_COMMAND" ]]; then
+    [[ $ST_KIND == r2 || $ST_KIND == s3 || $ST_REPOSITORY == s3:* ]] \
+      || die "--aws-profile and --keys-command are for S3 storages (r2, s3, or an s3: repository)"
+    [[ -z "${AMPM_ACCESS_KEY_ID:-}${AMPM_SECRET_ACCESS_KEY:-}" ]] \
+      || die "give either AMPM_ACCESS_KEY_ID/AMPM_SECRET_ACCESS_KEY or --aws-profile/--keys-command, not both"
+  elif [[ $ST_KIND == r2 || $ST_KIND == s3 ]]; then
     key="${AMPM_ACCESS_KEY_ID:-}" secret="${AMPM_SECRET_ACCESS_KEY:-}"
-    [[ -n "$key" && -n "$secret" ]] || die "set the access keys in AMPM_ACCESS_KEY_ID and AMPM_SECRET_ACCESS_KEY"
+    [[ -n "$key" && -n "$secret" ]] \
+      || die "set the access keys in AMPM_ACCESS_KEY_ID and AMPM_SECRET_ACCESS_KEY (or use --aws-profile or --keys-command)"
   fi
   ST_NAME="$name" ST_SECRETS="$("${SECRET[@]}" probe)"
   case "$here" in on) ST_BACKUP_HERE=yes ;; off) ST_BACKUP_HERE=no ;; *) ST_BACKUP_HERE="$(default_backup_here)" ;; esac
-  save_secrets "$name" "$ST_SECRETS" "$AMPM_PASSWORD" "$key" "$secret" || die "couldn't save the secrets"
+  save_secrets "$name" "$ST_SECRETS" "$pw" "$key" "$secret" || die "couldn't save the secrets"
   write_storage
   [[ -n "$STORAGE" && -f "$STORAGE_DIR/$STORAGE.conf" ]] || set_setting STORAGE "$name"
   echo "✓ Saved storage '$name' ($(storage_label)); backups $( [[ $ST_BACKUP_HERE == yes ]] && echo go || echo "don't go" ) there by default."
@@ -199,6 +245,7 @@ cmd_check() {
     0)  echo "✓ Connected to '$1'." ;;
     10) echo "There's no repository in '$1' yet." ;;
     12) echo "! Wrong password for the repository in '$1'." ;;
+    13) echo "! Couldn't get the password or keys for '$1':"; echo "$out" | tail -n 2 | sed 's/^error: //' ;;
     *)  echo "! Couldn't reach '$1':"; echo "$out" | tail -n 5; rc=1 ;;
   esac
   return $rc

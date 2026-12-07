@@ -61,7 +61,7 @@ count() { "$repo_dir/bin/rs" snapshots --json | python3 -c 'import json,sys; pri
 # Adding a storage doesn't change where backups go by default. --to picks storages for
 # one backup; a storage whose repository doesn't exist yet fails with a clear message
 # without stopping the others.
-printf '3\n%s\nextra\n\nx-password\nx-password\n' "$work/repo3" | "$repo_dir/bin/storage.sh" add >/dev/null
+printf '3\n%s\nextra\n\n\nx-password\nx-password\n' "$work/repo3" | "$repo_dir/bin/storage.sh" add >/dev/null
 grep -q '^ST_BACKUP_HERE=no' "$old/.config/ampm/storage/extra.conf" || fail "a new storage shouldn't join the defaults"
 before="$(AMPM_STORAGE=-legacy count)"
 "$repo_dir/bin/backup.sh" --quiet >/dev/null || fail "default backup should go to old-style only"
@@ -83,7 +83,7 @@ grep -q "no repository in 'extra'" <<<"$out" || fail "missing-repository error s
 [[ "$(count)" == 3 ]] || fail "migrated storage should still see its snapshots"
 
 # A second storage; backups go to both.
-printf '3\n%s\nusb\n\nother-password\nother-password\n' "$work/repo2" \
+printf '3\n%s\nusb\n\n\nother-password\nother-password\n' "$work/repo2" \
   | "$repo_dir/bin/storage.sh" add >/dev/null
 "$repo_dir/bin/storage.sh" here usb on >/dev/null
 "$repo_dir/bin/storage.sh" init usb >/dev/null

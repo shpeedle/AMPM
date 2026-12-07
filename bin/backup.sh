@@ -12,7 +12,7 @@ help_if_asked "$@"
 load_settings
 for a in "$@"; do [[ "${prev:-}" == --to ]] && export AMPM_TARGETS="$a"; prev="$a"; done
 for_each_target "$@"       # several target storages: run once for each
-load_env
+AMPM_NOTIFY_FAILURE="Backup FAILED" load_env
 [[ -n "$AMPM_STORAGE_NAME" || -n "${AMPM_STORAGE:-}" ]] && echo "→ Backing up to $(loaded_label)"
 
 keep=""
