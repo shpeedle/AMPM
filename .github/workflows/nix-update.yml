@@ -1,0 +1,65 @@
+# Once a month, move the Nix flake to the newest nixpkgs (and with it restic), test the
+# package, and open a pull request if anything changed. Pull requests opened by
+# GITHUB_TOKEN don't start other workflows, so the tests run here first, and then CI is
+# started by hand on the branch so the checks main requires show up on the PR.
+name: Update Nix inputs
+
+on:
+  schedule:
+    - cron: "17 6 1 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write     # to start CI on the pull request
+
+concurrency: nix-update
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v31
+
+      - name: Update flake.lock
+        id: update
+        run: |
+          old="$(nix eval --raw --inputs-from . nixpkgs#restic.version)"
+          nix flake update
+          if git diff --quiet flake.lock; then
+            echo "Already up to date."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          new="$(nix eval --raw --inputs-from . nixpkgs#restic.version)"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "restic=$old → $new" >> "$GITHUB_OUTPUT"
+
+      - name: Build and test the Nix package
+        if: steps.update.outputs.changed == 'true'
+        run: |
+          nix flake check -L
+          nix run . -- --version
+
+      - name: Open a pull request
+        if: steps.update.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESTIC: ${{ steps.update.outputs.restic }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          branch=nix-flake-update
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -C "$branch"
+          git commit -m "Update Nix inputs (restic $RESTIC)" flake.lock
+          git push --force origin "$branch"
+          body="$(printf 'Monthly `nix flake update`. restic in nixpkgs: %s.\n\n`nix flake check` passed in [this run](%s), which also ran test/cli.sh against the new package.' "$RESTIC" "$RUN_URL")"
+          if gh pr view "$branch" --json state -q .state 2>/dev/null | grep -q OPEN; then
+            gh pr edit "$branch" --body "$body"
+          else
+            gh pr create --head "$branch" --title "Update Nix inputs (restic $RESTIC)" --body "$body"
+          fi
+          gh workflow run ci.yml --ref "$branch"
